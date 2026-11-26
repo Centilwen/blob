@@ -1,5 +1,5 @@
 // 桌面软体球：GLFW + GLAD + GLM + stb_image + miniaudio，单文件
-// 物理：一圈质点 + 形状匹配（shape matching）+ 面积守恒，压扁、鼓起、拉长、滚动都是算出来的
+// 物理：二维有限元（三角形单元 + Neo-Hookean 材料），压扁、鼓起、拉长、滚动都是算出来的
 //
 // 结构（从上到下）：
 //   cfg            所有可调参数
@@ -32,43 +32,46 @@ using glm::vec2;
 namespace cfg {
 
 // 形状与窗口
-constexpr int   N   = 32;      // 圆周质点数
 constexpr float R   = 80.0f;   // 半径（像素）
 constexpr float WIN = 280.0f;  // 窗口边长，要比直径大，留出变形空间
 
+// 材料（有限元；密度取 1，刚度单位是 像素²/秒²）
+constexpr float MU      = 8.0e6f; // 剪切刚度：越小越软，越容易拉长压扁
+constexpr float LAMBDA  = 6.0e7f; // 面积刚度：越大越保面积，压扁时别处鼓得越明显
+constexpr float SQUASH_LIMIT = 0.6f;    // 单元面积压到静止时的这个比例以下……
+constexpr float SQUASH_STIFF = 1.2e8f;  // ……就额外往回顶：防止硬挤时网格翻面、折在一起
+
 // 物理
 constexpr float GRAVITY    = 2500.0f; // 像素/秒²
-constexpr float STIFF      = 0.06f;   // 形状刚度：越小越软
 constexpr float DAMP       = 0.6f;    // 空气阻尼（与帧率无关）
 constexpr float WALL_E     = 0.35f;   // 墙和普通地面的弹性
-constexpr float TRAMP_E    = 1.15f;   // 任务栏跳床的弹性
+constexpr float TRAMP_E    = 0.85f;   // 任务栏跳床的弹性
 constexpr float TRAMP_KICK = 350.0f;  // 跳床额外向上的速度
+constexpr float TRAMP_MIN  = 150.0f;  // 整个球下落快过它，跳床才弹
 constexpr float VMAX       = 4500.0f; // 速度上限，防止跳床无限加速
-constexpr float INNER_DAMP = 0.08f;   // 内部阻尼：吃掉形变振动的能量，越大越像面团、越不弹
+constexpr float INNER_DAMP = 0.12f;   // 内部阻尼：吃掉形变振动的能量，越大越像面团、越不弹
 constexpr float FRICTION   = 0.9f;    // 贴墙/地面时的切向摩擦
 constexpr float H          = 1.0f / 480.0f; // 固定物理步长：手感不随帧率变化
+constexpr int   SUBSTEPS   = 8;       // 每个固定步长再细分几次（显式积分的稳定性要求，调硬材料时要加大）
 constexpr float MAX_FRAME_DT = 0.1f;  // 单帧最多模拟这么久，卡顿后不会一下子追太多步
-constexpr float AREA_STIFF  = 0.5f;   // 面积守恒强度（0~1）：越大，压扁时别处鼓得越明显
-constexpr float MAX_STRETCH = 1.5f;   // 质点离球心最远几倍半径：防止拉出窗口被裁掉
-constexpr float SMOOTH      = 0.15f;  // 抹平相邻点之间的锯齿，防止轮廓打结
+constexpr float MAX_STRETCH = 1.5f;   // 节点离质心最远几倍半径：防止拉出窗口被裁掉
 
 // 鼠标拖拽
 constexpr float GRAB_K          = 40.0f;   // 鼠标拉力系数
 constexpr float GRAB_MAX        = 60000.f; // 鼠标拉力上限（加速度）
 constexpr float GRAB_DAMP_SCALE = 8.0f;    // 抓住时阻尼放大倍数
-constexpr float GRAB_SPREAD     = 8.0f;    // 抓点两侧各带动几个质点：越小拉出来越尖，太小会打结
-constexpr float GRAB_STIFF      = 0.006f;  // 抓住时的形状刚度（比 STIFF 软，才拉得长）
+constexpr float GRAB_RADIUS     = 60.0f;   // 抓点周围多大一块被主要拉动
+constexpr float GRAB_LOCAL      = 0.7f;    // 拉力有多少集中在抓点附近（0 = 整个球平移）
+constexpr float GRAB_SOFTEN     = 0.35f;   // 抓住时刚度打几折，才拉得长
 constexpr float STIFF_RECOVER   = 0.01f;   // 松手后每步恢复多少刚度：越大回弹越猛
 
 // 表情
 constexpr float FAST_SPEED = 1500.0f; // 超过这个速度算“飞得快”
 constexpr float LAUGH_HOLD = 0.3f;    // 慢下来后狂笑再保持几秒
 constexpr float DOUBT_HOLD = 1.2f;    // 笑完以后质疑脸保持几秒
-constexpr float HIT_IMPACT = 1200.0f; // 撞击速度超过它就闪一下撞击图
-constexpr float HIT_HOLD   = 0.3f;    // 撞击图停留几秒
 
 // 音效
-constexpr float LAUGH_IMPACT      = 2200.0f; // 撞击速度超过它才笑
+constexpr float LAUGH_IMPACT      = 2800.0f; // 撞击速度超过它才笑（节点速度比整球快，门槛相应高一些）
 constexpr float LAUGH_REHIT_GAP   = 0.3f;    // 隔这么久再撞才算“又撞了一次”（一次碰撞会跨好几帧）
 constexpr float LAUGH_PITCH_MIN   = 0.9f;    // 音调在 [MIN, MIN + RANGE] 里随机
 constexpr float LAUGH_PITCH_RANGE = 0.25f;
@@ -85,37 +88,41 @@ struct Bounds {
     bool  trampoline;  // 底边是任务栏跳床
 };
 
+// 二维有限元软体：圆面铺满三角形单元，稳定 Neo-Hookean 材料（Smith 等，2018），显式时间积分。
+// 压得再扁甚至翻面也能弹回来。密度取 1，所以节点质量就是它分到的面积。
 class SoftBody {
 public:
-    struct Point { vec2 x, prev, v; };
+    struct Node {
+        vec2  x, v;
+        vec2  rest;   // 静止时相对球心的位置
+        float mass;
+    };
 
-    explicit SoftBody(vec2 center) : pts_(cfg::N), rest_(cfg::N), grabWeight_(cfg::N) {
-        for (int i = 0; i < cfg::N; i++) {
-            float a = 6.2831853f * i / cfg::N;
-            rest_[i] = vec2(cosf(a), sinf(a)) * cfg::R;
-            pts_[i] = { center + rest_[i], center + rest_[i], vec2(0) };
-        }
-        restArea_ = area();
+    explicit SoftBody(vec2 center) {
+        buildMesh(center);
+        force_.resize(nodes_.size());
+        grabWeight_.resize(nodes_.size());
+        kicked_.resize(nodes_.size());
     }
 
     // 抓住球上 at 这个位置。没点在球上返回 false
     bool grab(vec2 at) {
-        const vec2 c = centroid();
-        for (int i = 0; i < cfg::N; i++) {
-            // at 落在哪个扇形三角（球心、第 i 点、下一点）里
-            vec2 a = pts_[i].x - c, b = pts_[(i + 1) % cfg::N].x - c, p = at - c;
-            float det = cross(a, b);
-            if (std::fabs(det) < 1e-6f) continue;
-            float s = cross(p, b) / det, u = cross(a, p) / det;
-            if (s < 0 || u < 0 || s + u > 1) continue;
-
-            float depth = s + u;  // 0 = 球心，1 = 边缘
-            setGrabWeights(i + (depth > 0 ? u / depth : 0.0f), depth);
-            grabOffset_ = rotate(grabbedPoint() - at, -rotation(c));
-            grabbed_ = true;
-            return true;
+        if (!contains(at)) return false;
+        float sum = 0;
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            float d = glm::length(nodes_[i].x - at) / cfg::GRAB_RADIUS;
+            grabWeight_[i] = d < 1 ? nodes_[i].mass * 0.5f * (1 + cosf(3.14159265f * d)) : 0.0f;
+            sum += grabWeight_[i];
         }
-        return false;
+        // 权重总和为 1：一部分力分给整个球，一部分集中在抓点附近
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            float share = nodes_[i].mass / mass_;
+            float local = sum > 0 ? grabWeight_[i] / sum : share;
+            grabWeight_[i] = (1 - cfg::GRAB_LOCAL) * share + cfg::GRAB_LOCAL * local;
+        }
+        grabOffset_ = rotate(grabbedPoint() - at, -rotation(centroid()));
+        grabbed_ = true;
+        return true;
     }
 
     void release()       { grabbed_ = false; }
@@ -124,31 +131,48 @@ public:
     // 推进一个固定步长 cfg::H。mouse 只在抓住时有用。
     // 返回这一步里最大的撞击速度（没撞到就是 0）。
     float step(vec2 mouse, const Bounds& bounds) {
-        integrate(mouse);
-        matchShape();
-        preserveArea();
-        limitStretch();
-        updateVelocities();
+        // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
+        if (grabbed_) stiff_ = cfg::GRAB_SOFTEN;
+        else          stiff_ += (1 - stiff_) * cfg::STIFF_RECOVER;
+
+        float impact = 0;
+        for (int s = 0; s < cfg::SUBSTEPS; s++) {  // 显式积分要用小步长才稳定
+            integrate(mouse, cfg::H / cfg::SUBSTEPS);
+            limitStretch();
+            impact = std::max(impact, collide(bounds));
+        }
         dampDeformation();
-        return collide(bounds);
+
+        if (++stepsSinceCheck_ >= 24) {  // 每 0.05 秒查一次，连续 4 次都缠着才动手
+            stepsSinceCheck_ = 0;
+            woundCount_ = wound() ? woundCount_ + 1 : 0;
+            if (woundCount_ >= 4) { restoreShape(bounds); woundCount_ = 0; }
+        }
+        return impact;
     }
 
-    vec2 centroid() const {
+    vec2 centroid() const {  // 质心
         vec2 c(0);
-        for (auto& p : pts_) c += p.x;
-        return c / float(cfg::N);
+        for (auto& n : nodes_) c += n.x * n.mass;
+        return c / mass_;
     }
 
     vec2 meanVelocity() const {
         vec2 v(0);
-        for (auto& p : pts_) v += p.v;
-        return v / float(cfg::N);
+        for (auto& n : nodes_) v += n.v * n.mass;
+        return v / mass_;
     }
 
-    const std::vector<Point>& points() const    { return pts_; }
-    const std::vector<vec2>&  restShape() const { return rest_; }  // 静止形状（相对质心）
+    const std::vector<Node>&     nodes() const     { return nodes_; }
+    const std::vector<unsigned>& triangles() const { return indices_; }  // 每 3 个下标一个三角形
 
 private:
+    struct Element {
+        unsigned  a, b, c;
+        glm::mat2 invDm;  // 静止时两条边组成的矩阵的逆
+        float     area;   // 静止面积
+    };
+
     static float cross(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
 
     static vec2 rotate(vec2 v, float angle) {
@@ -156,183 +180,233 @@ private:
         return vec2(ca * v.x - sa * v.y, sa * v.x + ca * v.y);
     }
 
+    static constexpr int RIM = 32;  // 最外圈节点数，排在 nodes_ 末尾
+
+    // 同心圆环布点，相邻两环之间连成三角形
+    void buildMesh(vec2 center) {
+        constexpr int RINGS = 6;
+        constexpr int COUNT[RINGS] = { 1, 8, 14, 20, 26, RIM };
+        unsigned start[RINGS];
+        for (int k = 0; k < RINGS; k++) {
+            start[k] = (unsigned)nodes_.size();
+            float radius = cfg::R * k / (RINGS - 1);
+            for (int i = 0; i < COUNT[k]; i++) {
+                float a = 6.2831853f * i / COUNT[k];
+                vec2 rest = vec2(cosf(a), sinf(a)) * radius;
+                nodes_.push_back({ center + rest, vec2(0), rest, 0.0f });
+            }
+        }
+        for (int i = 0; i < COUNT[1]; i++)  // 圆心到第一圈
+            addElement(start[0], start[1] + i, start[1] + (i + 1) % COUNT[1]);
+        for (int k = 1; k + 1 < RINGS; k++) {
+            const int ni = COUNT[k], no = COUNT[k + 1];
+            auto in  = [&](int i) { return start[k] + i % ni; };
+            auto out = [&](int j) { return start[k + 1] + j % no; };
+            for (int i = 0, j = 0; i < ni || j < no; ) {
+                // 哪一圈的下一个点角度更靠前，就先接哪一圈
+                if (j >= no || (i < ni && (i + 1) * no < (j + 1) * ni)) { addElement(in(i), out(j), in(i + 1)); i++; }
+                else                                                   { addElement(in(i), out(j), out(j + 1)); j++; }
+            }
+        }
+    }
+
+    void addElement(unsigned a, unsigned b, unsigned c) {
+        vec2 ab = nodes_[b].rest - nodes_[a].rest, ac = nodes_[c].rest - nodes_[a].rest;
+        if (cross(ab, ac) < 0) { std::swap(b, c); std::swap(ab, ac); }  // 统一绕向
+        float area = cross(ab, ac) * 0.5f;
+        elements_.push_back({ a, b, c, glm::inverse(glm::mat2(ab, ac)), area });
+        indices_.insert(indices_.end(), { a, b, c });
+        for (unsigned n : { a, b, c }) nodes_[n].mass += area / 3;
+        mass_ += area;
+    }
+
+    bool contains(vec2 p) const {
+        for (auto& e : elements_) {
+            vec2 a = nodes_[e.a].x, b = nodes_[e.b].x - a, c = nodes_[e.c].x - a, q = p - a;
+            float det = cross(b, c);
+            if (std::fabs(det) < 1e-6f) continue;
+            float s = cross(q, c) / det, u = cross(b, q) / det;
+            if (s >= 0 && u >= 0 && s + u <= 1) return true;
+        }
+        return false;
+    }
+
     // 当前形状相对原形转过的最佳角度
     float rotation(vec2 c) const {
         float sd = 0, sc = 0;
-        for (int i = 0; i < cfg::N; i++) {
-            vec2 q = pts_[i].x - c;
-            sd += rest_[i].x * q.x + rest_[i].y * q.y;
-            sc += rest_[i].x * q.y - rest_[i].y * q.x;
+        for (auto& n : nodes_) {
+            vec2 q = n.x - c;
+            sd += n.mass * glm::dot(n.rest, q);
+            sc += n.mass * cross(n.rest, q);
         }
         return atan2f(sc, sd);
     }
 
-    // 多边形面积（有向）
-    float area() const {
-        const vec2 c = centroid();
-        float a = 0;
-        for (int i = 0; i < cfg::N; i++)
-            a += cross(pts_[i].x - c, pts_[(i + 1) % cfg::N].x - c);
-        return a * 0.5f;
-    }
-
-    // 抓点的权重（总和为 1）：抓得越靠边，力越集中在附近那段边缘上；抓球心就是整个球一起拖
-    void setGrabWeights(float ringPos, float depth) {
-        float local[cfg::N], sum = 0;
-        for (int i = 0; i < cfg::N; i++) {
-            float d = std::fabs(i - ringPos);
-            d = std::min(d, cfg::N - d);  // 沿圆周的距离
-            local[i] = d < cfg::GRAB_SPREAD ? 0.5f * (1 + cosf(3.14159265f * d / cfg::GRAB_SPREAD)) : 0.0f;
-            sum += local[i];
-        }
-        for (int i = 0; i < cfg::N; i++)
-            grabWeight_[i] = (1 - depth) / cfg::N + depth * local[i] / sum;
-    }
-
     vec2 grabbedPoint() const {
         vec2 g(0);
-        for (int i = 0; i < cfg::N; i++) g += pts_[i].x * grabWeight_[i];
+        for (size_t i = 0; i < nodes_.size(); i++) g += nodes_[i].x * grabWeight_[i];
         return g;
     }
 
-    // 外力 + 位置积分
-    void integrate(vec2 mouse) {
+    // 每个单元：由当前形状求变形梯度 F，再按 Neo-Hookean 应力把力分给三个节点
+    void addElasticForces() {
+        const float mu = cfg::MU * stiff_, lambda = cfg::LAMBDA * stiff_;
+        const float alpha = 1 + mu / lambda;  // 让静止形状正好不受力
+        for (auto& e : elements_) {
+            const vec2 x0 = nodes_[e.a].x;
+            const glm::mat2 F = glm::mat2(nodes_[e.b].x - x0, nodes_[e.c].x - x0) * e.invDm;
+            const float J = glm::determinant(F);                       // 面积变化比例
+            const glm::mat2 dJ(F[1][1], -F[1][0], -F[0][1], F[0][0]);  // J 对 F 的导数
+            float pressure = lambda * (J - alpha);
+            if (J < cfg::SQUASH_LIMIT) pressure += cfg::SQUASH_STIFF * (J - cfg::SQUASH_LIMIT);
+            const glm::mat2 P = F * mu + dJ * pressure;                // 第一类 Piola-Kirchhoff 应力
+            const glm::mat2 f = P * glm::transpose(e.invDm) * -e.area;
+            force_[e.b] += f[0];
+            force_[e.c] += f[1];
+            force_[e.a] -= f[0] + f[1];
+        }
+    }
+
+    // 内力 + 外力，显式积分
+    void integrate(vec2 mouse, float dt) {
+        std::fill(force_.begin(), force_.end(), vec2(0));
+        addElasticForces();
+
         vec2 pull(0);
-        if (grabbed_) {   // 有上限的拉力：鼠标是牵引，不是瞬移。只拉抓住的那一块
+        if (grabbed_) {   // 有上限的拉力：鼠标是牵引，不是瞬移。只主要拉抓住的那一块
             vec2 target = mouse + rotate(grabOffset_, rotation(centroid()));
             pull = (target - grabbedPoint()) * cfg::GRAB_K * cfg::GRAB_K;
             float m = glm::length(pull);
             if (m > cfg::GRAB_MAX) pull *= cfg::GRAB_MAX / m;
         }
         // 抓住时阻尼加大，防止绕着鼠标来回甩
-        float damp = expf(-(grabbed_ ? cfg::DAMP * cfg::GRAB_DAMP_SCALE : cfg::DAMP) * cfg::H);
-        for (int i = 0; i < cfg::N; i++) {
-            Point& p = pts_[i];
-            vec2 acc(0, cfg::GRAVITY);
-            if (grabbed_) acc += pull * (cfg::N * grabWeight_[i]);  // 整体受到的加速度仍是 pull
-            p.v = (p.v + acc * cfg::H) * damp;
-            p.prev = p.x;
-            p.x += p.v * cfg::H;
+        float damp = expf(-(grabbed_ ? cfg::DAMP * cfg::GRAB_DAMP_SCALE : cfg::DAMP) * dt);
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            Node& n = nodes_[i];
+            vec2 acc = vec2(0, cfg::GRAVITY) + force_[i] / n.mass;
+            if (grabbed_) acc += pull * (mass_ * grabWeight_[i] / n.mass);  // 整体受到的加速度仍是 pull
+            n.v = (n.v + acc * dt) * damp;
+            n.x += n.v * dt;
         }
     }
 
-    // 形状匹配：求最佳旋转角，把每个点往“转过的原形”上拉
-    void matchShape() {
+    // 极端猛甩时内部节点偶尔会绕成两圈：单元都没翻面，弹性力发现不了，也就永远解不开。
+    // 判断方法：内部节点周围各三角形的角加起来应该正好是一圈
+    bool wound() const {
+        std::vector<float> angle(nodes_.size(), 0.0f);
+        for (auto& e : elements_) {
+            const unsigned id[3] = { e.a, e.b, e.c };
+            for (int k = 0; k < 3; k++) {
+                vec2 o = nodes_[id[k]].x, u = nodes_[id[(k + 1) % 3]].x - o, v = nodes_[id[(k + 2) % 3]].x - o;
+                angle[id[k]] += atan2f(cross(u, v), glm::dot(u, v));
+            }
+        }
+        for (size_t i = 0; i + RIM < nodes_.size(); i++)
+            if (std::fabs(angle[i] - 6.2831853f) > 1.0f) return true;
+        return false;
+    }
+
+    // 保持位置、朝向和整体速度，把形状复原
+    void restoreShape(const Bounds& b) {
+        const vec2 vc = meanVelocity();
         vec2 c = centroid();
-        float angle = rotation(c);
-        // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
-        if (grabbed_) stiff_ = cfg::GRAB_STIFF;
-        else          stiff_ += (cfg::STIFF - stiff_) * cfg::STIFF_RECOVER;
-        vec2 goal[cfg::N], off[cfg::N];  // 目标位置、当前偏离目标多少
-        for (int i = 0; i < cfg::N; i++) {
-            goal[i] = c + rotate(rest_[i], angle);
-            off[i] = pts_[i].x - goal[i];
-        }
-        for (int i = 0; i < cfg::N; i++) {
-            // 偏离量向两个邻居看齐一点：大范围形变基本不受影响，尖刺和打结很快抹掉
-            vec2 neighbors = (off[(i + cfg::N - 1) % cfg::N] + off[(i + 1) % cfg::N]) * 0.5f;
-            pts_[i].x += (neighbors - off[i]) * cfg::SMOOTH;
-            pts_[i].x += (goal[i] - pts_[i].x) * stiff_;
-        }
+        const float angle = rotation(c);
+        c = glm::clamp(c, vec2(b.left, b.top) + cfg::R, vec2(b.right, b.bottom) - cfg::R);
+        for (auto& n : nodes_) { n.x = c + rotate(n.rest, angle); n.v = vc; }
     }
 
-    // 面积守恒：沿面积梯度挪动各点，一处被压扁，别处就鼓出来
-    void preserveArea() {
-        vec2 grad[cfg::N];
-        float sum = 0;
-        for (int i = 0; i < cfg::N; i++) {
-            vec2 a = pts_[(i + cfg::N - 1) % cfg::N].x, b = pts_[(i + 1) % cfg::N].x;
-            grad[i] = vec2(b.y - a.y, a.x - b.x) * 0.5f;
-            sum += glm::dot(grad[i], grad[i]);
-        }
-        if (sum <= 0) return;
-        float k = cfg::AREA_STIFF * (area() - restArea_) / sum;
-        for (int i = 0; i < cfg::N; i++) pts_[i].x -= grad[i] * k;
-    }
-
+    // 节点离质心太远就拦住：防止拉出窗口被裁掉
     void limitStretch() {
-        const vec2 c = centroid();
+        const vec2 c = centroid(), vc = meanVelocity();
         const float maxR = cfg::R * cfg::MAX_STRETCH;
-        for (auto& p : pts_) {
-            vec2 r = p.x - c;
+        for (auto& n : nodes_) {
+            vec2 r = n.x - c;
             float d = glm::length(r);
-            if (d > maxR) p.x = c + r * (maxR / d);
+            if (d <= maxR) continue;
+            vec2 dir = r / d;
+            n.x = c + dir * maxR;
+            n.v -= dir * std::max(0.0f, glm::dot(n.v - vc, dir));  // 去掉继续往外的速度
         }
     }
 
-    // 由位置差得到速度
-    void updateVelocities() {
-        for (auto& p : pts_) p.v = (p.x - p.prev) / cfg::H;
-    }
-
-    // 内部阻尼：把每个点的速度往“整体刚体运动”靠，消耗形变能量
+    // 内部阻尼：把每个节点的速度往“整体刚体运动”靠，消耗形变能量
     void dampDeformation() {
         vec2 c = centroid();
         vec2 vc = meanVelocity();
         float angularMomentum = 0, inertia = 0;
-        for (auto& p : pts_) {
-            vec2 r = p.x - c;
-            angularMomentum += r.x * p.v.y - r.y * p.v.x;
-            inertia += glm::dot(r, r);
+        for (auto& n : nodes_) {
+            vec2 r = n.x - c;
+            angularMomentum += n.mass * cross(r, n.v);
+            inertia += n.mass * glm::dot(r, r);
         }
         float w = inertia > 0 ? angularMomentum / inertia : 0;
-        for (auto& p : pts_) {
-            vec2 r = p.x - c;
-            p.v += (vc + vec2(-w * r.y, w * r.x) - p.v) * cfg::INNER_DAMP;
+        for (auto& n : nodes_) {
+            vec2 r = n.x - c;
+            n.v += (vc + vec2(-w * r.y, w * r.x) - n.v) * cfg::INNER_DAMP;
         }
     }
 
     // 碰撞 + 限速，返回最大撞击速度
     float collide(const Bounds& b) {
         using cfg::WALL_E;
-        using cfg::FRICTION;
+        const float friction = powf(cfg::FRICTION, 1.0f / cfg::SUBSTEPS);
+        // 跳床只弹正在下落的球（看整体速度，单个节点的抖动不算），
+        // 每次落地每个节点只踢一次，否则能量会越攒越多
+        const float fall = meanVelocity().y;
+        const bool bounceUp = b.trampoline && fall > cfg::TRAMP_MIN;
+        if (fall <= 0) std::fill(kicked_.begin(), kicked_.end(), char(0));
         float impact = 0;
-        for (auto& p : pts_) {
-            if (p.x.x < b.left)  { p.x.x = b.left;  if (p.v.x < 0) { impact = std::max(impact, -p.v.x); p.v.x *= -WALL_E; p.v.y *= FRICTION; } }
-            if (p.x.x > b.right) { p.x.x = b.right; if (p.v.x > 0) { impact = std::max(impact,  p.v.x); p.v.x *= -WALL_E; p.v.y *= FRICTION; } }
-            if (p.x.y < b.top)   { p.x.y = b.top;   if (p.v.y < 0) { impact = std::max(impact, -p.v.y); p.v.y *= -WALL_E; p.v.x *= FRICTION; } }
-            if (p.x.y > b.bottom) {
-                p.x.y = b.bottom;
-                if (p.v.y > 0) {
-                    impact = std::max(impact, p.v.y);
-                    p.v.y = b.trampoline ? -(p.v.y * cfg::TRAMP_E + cfg::TRAMP_KICK) : -p.v.y * WALL_E;
-                    p.v.x *= FRICTION;
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            Node& n = nodes_[i];
+            if (n.x.x < b.left)  { n.x.x = b.left;  if (n.v.x < 0) { impact = std::max(impact, -n.v.x); n.v.x *= -WALL_E; n.v.y *= friction; } }
+            if (n.x.x > b.right) { n.x.x = b.right; if (n.v.x > 0) { impact = std::max(impact,  n.v.x); n.v.x *= -WALL_E; n.v.y *= friction; } }
+            if (n.x.y < b.top)   { n.x.y = b.top;   if (n.v.y < 0) { impact = std::max(impact, -n.v.y); n.v.y *= -WALL_E; n.v.x *= friction; } }
+            if (n.x.y > b.bottom) {
+                n.x.y = b.bottom;
+                if (n.v.y > 0) {
+                    impact = std::max(impact, n.v.y);
+                    const bool kick = bounceUp && !kicked_[i];
+                    n.v.y = kick ? -(n.v.y * cfg::TRAMP_E + cfg::TRAMP_KICK) : -n.v.y * WALL_E;
+                    if (kick) kicked_[i] = 1;
+                    n.v.x *= friction;
                 }
             }
-            float m = glm::length(p.v);
-            if (m > cfg::VMAX) p.v *= cfg::VMAX / m;
+            float m = glm::length(n.v);
+            if (m > cfg::VMAX) n.v *= cfg::VMAX / m;
         }
         return impact;
     }
 
-    std::vector<Point> pts_;
-    std::vector<vec2>  rest_;
-    std::vector<float> grabWeight_;
-    vec2  grabOffset_{ 0 };     // 抓住时鼠标和抓取块中心的偏差（随球一起转）
-    float restArea_ = 0;
-    float stiff_ = cfg::STIFF;  // 当前形状刚度
+    std::vector<Node>     nodes_;
+    std::vector<Element>  elements_;
+    std::vector<unsigned> indices_;
+    std::vector<vec2>     force_;
+    std::vector<float>    grabWeight_;
+    std::vector<char>     kicked_;  // 这次落地里哪些节点已经被跳床踢过
+    vec2  grabOffset_{ 0 };  // 抓住时鼠标和抓取块中心的偏差（随球一起转）
+    float mass_ = 0;
+    float stiff_ = 1;        // 当前刚度倍率
+    int   stepsSinceCheck_ = 0, woundCount_ = 0;
     bool  grabbed_ = false;
 };
 
 // ============================================================
 // 表情（从上往下第一个符合的生效）：
-//   被抓→质疑；刚撞上→撞击图；笑声在播或飞得快→狂笑；刚笑完→质疑；否则呆
+//   被抓→质疑；笑声在播或飞得快→狂笑；刚笑完→质疑；否则呆
 // ============================================================
-enum class Mood { Idle, Laugh, Doubt, Hit };
-constexpr int MOOD_COUNT = 4;
+enum class Mood { Idle, Laugh, Doubt };
+constexpr int MOOD_COUNT = 3;
 
 class Expression {
 public:
-    // 每帧调用一次：hit 是本帧撞得够重，speed 是球整体速度大小
-    Mood update(bool grabbed, bool hit, bool soundPlaying, float speed, float frameDt) {
+    // 每帧调用一次：speed 是球整体速度大小
+    Mood update(bool grabbed, bool soundPlaying, float speed, float frameDt) {
         const bool fast = speed > cfg::FAST_SPEED;
         fastTimer_ = fast ? cfg::LAUGH_HOLD : std::max(0.0f, fastTimer_ - frameDt);
-        hitTimer_  = hit  ? cfg::HIT_HOLD   : std::max(0.0f, hitTimer_ - frameDt);
         const bool laughing = soundPlaying || fastTimer_ > 0;
         doubtTimer_ = laughing ? cfg::DOUBT_HOLD : std::max(0.0f, doubtTimer_ - frameDt);
 
         if (grabbed)         return Mood::Doubt;
-        if (hitTimer_ > 0)   return Mood::Hit;
         if (laughing)        return Mood::Laugh;
         if (doubtTimer_ > 0) return Mood::Doubt;
         return Mood::Idle;
@@ -340,12 +414,11 @@ public:
 
 private:
     float fastTimer_ = 0;
-    float hitTimer_ = 0;
     float doubtTimer_ = 0;
 };
 
 // ============================================================
-// 网格（三角扇：中心点 + 一圈 + 闭合）
+// 网格：有限元节点直接当顶点，贴图按静止位置贴上去，内部跟着真实变形
 // ============================================================
 struct Vertex {
     vec2 pos;  // 窗口内的 NDC
@@ -360,13 +433,11 @@ std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin) {
     };
 
     std::vector<Vertex> mesh;
-    mesh.reserve(cfg::N + 2);
-    mesh.push_back({ ndc(body.centroid()), vec2(0.5f) });
-    for (int i = 0; i <= cfg::N; i++) {
-        int k = i % cfg::N;
-        vec2 r = body.restShape()[k] / cfg::R;
+    mesh.reserve(body.nodes().size());
+    for (auto& n : body.nodes()) {
+        vec2 r = n.rest / cfg::R;
         // 图片上下已翻转，屏幕 y 向下
-        mesh.push_back({ ndc(body.points()[k].x), vec2(0.5f + 0.5f * r.x, 0.5f - 0.5f * r.y) });
+        mesh.push_back({ ndc(n.x), vec2(0.5f + 0.5f * r.x, 0.5f - 0.5f * r.y) });
     }
     return mesh;
 }
@@ -376,14 +447,19 @@ std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin) {
 // ============================================================
 class Renderer {
 public:
-    Renderer() {  // 需要当前线程已有 OpenGL 上下文
+    // 需要当前线程已有 OpenGL 上下文。三角形下标固定不变，顶点每帧更新
+    Renderer(size_t vertexCount, const std::vector<unsigned>& triangles)
+        : indexCount_((GLsizei)triangles.size()) {
         prog_ = createProgram();
 
         glGenVertexArrays(1, &vao_);
         glGenBuffers(1, &vbo_);
+        glGenBuffers(1, &ebo_);
         glBindVertexArray(vao_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangles.size() * sizeof(unsigned), triangles.data(), GL_STATIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER, (cfg::N + 2) * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
         glEnableVertexAttribArray(0);
@@ -394,15 +470,12 @@ public:
         faces_[(int)Mood::Idle]  = loadTexture("think.png");
         faces_[(int)Mood::Laugh] = loadTexture("laugh.png");
         faces_[(int)Mood::Doubt] = loadTexture("doubt.png");
-        faces_[(int)Mood::Hit]   = loadTexture("hit.png");
     }
-
-    // 这个表情有没有自己的图
-    bool has(Mood mood) const { return faces_[(int)mood] != 0; }
 
     ~Renderer() {  // 要在上下文销毁之前析构
         glDeleteTextures(MOOD_COUNT, faces_);  // 值为 0 的项会被忽略
         glDeleteBuffers(1, &vbo_);
+        glDeleteBuffers(1, &ebo_);
         glDeleteVertexArrays(1, &vao_);
         glDeleteProgram(prog_);
     }
@@ -419,7 +492,7 @@ public:
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferSubData(GL_ARRAY_BUFFER, 0, mesh.size() * sizeof(Vertex), mesh.data());
-        glDrawArrays(GL_TRIANGLE_FAN, 0, (GLsizei)mesh.size());
+        glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
     }
 
 private:
@@ -471,7 +544,8 @@ void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
         return t ? t : faces_[(int)Mood::Idle];
     }
 
-    GLuint prog_ = 0, vao_ = 0, vbo_ = 0;
+    GLuint prog_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
+    GLsizei indexCount_ = 0;
     GLuint faces_[MOOD_COUNT] = {};  // 按 Mood 下标
 };
 
@@ -630,7 +704,8 @@ public:
     App()
         : window_((int)cfg::WIN, "blob"),
           bounds_(window_.screenBounds()),
-          body_(startPosition(bounds_)) {
+          body_(startPosition(bounds_)),
+          renderer_(body_.nodes().size(), body_.triangles()) {
         window_.onLeftButton([this](bool pressed) { handleLeftButton(pressed); });
     }
 
@@ -655,8 +730,7 @@ private:
     void tick(float frameDt) {
         float impact = simulate(frameDt);
         laugh_.update(impact, frameDt);
-        const bool hit = impact > cfg::HIT_IMPACT && renderer_.has(Mood::Hit);  // 没放 hit.png 就不切
-        Mood mood = expression_.update(body_.grabbed(), hit, laugh_.isPlaying(),
+        Mood mood = expression_.update(body_.grabbed(), laugh_.isPlaying(),
                                        glm::length(body_.meanVelocity()), frameDt);
         render(mood);
         window_.endFrame();  // 鼠标回调在这里触发
