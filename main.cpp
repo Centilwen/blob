@@ -1,5 +1,5 @@
 // 桌面软体球：GLFW + GLAD + GLM + stb_image + miniaudio，单文件
-// 物理：一圈质点 + 形状匹配（shape matching），压扁、回弹、滚动都是算出来的
+// 物理：一圈质点 + 形状匹配（shape matching）+ 面积守恒，压扁、鼓起、拉长、滚动都是算出来的
 //
 // 结构（从上到下）：
 //   cfg            所有可调参数
@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
-#include <optional>
 #include <utility>
 #include <vector>
 using glm::vec2;
@@ -49,11 +48,17 @@ constexpr float INNER_DAMP = 0.08f;   // 内部阻尼：吃掉形变振动的能
 constexpr float FRICTION   = 0.9f;    // 贴墙/地面时的切向摩擦
 constexpr float H          = 1.0f / 480.0f; // 固定物理步长：手感不随帧率变化
 constexpr float MAX_FRAME_DT = 0.1f;  // 单帧最多模拟这么久，卡顿后不会一下子追太多步
+constexpr float AREA_STIFF  = 0.5f;   // 面积守恒强度（0~1）：越大，压扁时别处鼓得越明显
+constexpr float MAX_STRETCH = 1.5f;   // 质点离球心最远几倍半径：防止拉出窗口被裁掉
+constexpr float SMOOTH      = 0.15f;  // 抹平相邻点之间的锯齿，防止轮廓打结
 
 // 鼠标拖拽
 constexpr float GRAB_K          = 40.0f;   // 鼠标拉力系数
 constexpr float GRAB_MAX        = 60000.f; // 鼠标拉力上限（加速度）
 constexpr float GRAB_DAMP_SCALE = 8.0f;    // 抓住时阻尼放大倍数
+constexpr float GRAB_SPREAD     = 8.0f;    // 抓点两侧各带动几个质点：越小拉出来越尖，太小会打结
+constexpr float GRAB_STIFF      = 0.006f;  // 抓住时的形状刚度（比 STIFF 软，才拉得长）
+constexpr float STIFF_RECOVER   = 0.01f;   // 松手后每步恢复多少刚度：越大回弹越猛
 
 // 表情
 constexpr float FAST_SPEED = 1500.0f; // 超过这个速度算“飞得快”
@@ -84,19 +89,45 @@ class SoftBody {
 public:
     struct Point { vec2 x, prev, v; };
 
-    explicit SoftBody(vec2 center) : pts_(cfg::N), rest_(cfg::N) {
+    explicit SoftBody(vec2 center) : pts_(cfg::N), rest_(cfg::N), grabWeight_(cfg::N) {
         for (int i = 0; i < cfg::N; i++) {
             float a = 6.2831853f * i / cfg::N;
             rest_[i] = vec2(cosf(a), sinf(a)) * cfg::R;
             pts_[i] = { center + rest_[i], center + rest_[i], vec2(0) };
         }
+        restArea_ = area();
     }
 
-    // 推进一个固定步长 cfg::H。pull 有值表示鼠标正在往该点牵引。
+    // 抓住球上 at 这个位置。没点在球上返回 false
+    bool grab(vec2 at) {
+        const vec2 c = centroid();
+        for (int i = 0; i < cfg::N; i++) {
+            // at 落在哪个扇形三角（球心、第 i 点、下一点）里
+            vec2 a = pts_[i].x - c, b = pts_[(i + 1) % cfg::N].x - c, p = at - c;
+            float det = cross(a, b);
+            if (std::fabs(det) < 1e-6f) continue;
+            float s = cross(p, b) / det, u = cross(a, p) / det;
+            if (s < 0 || u < 0 || s + u > 1) continue;
+
+            float depth = s + u;  // 0 = 球心，1 = 边缘
+            setGrabWeights(i + (depth > 0 ? u / depth : 0.0f), depth);
+            grabOffset_ = rotate(grabbedPoint() - at, -rotation(c));
+            grabbed_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    void release()       { grabbed_ = false; }
+    bool grabbed() const { return grabbed_; }
+
+    // 推进一个固定步长 cfg::H。mouse 只在抓住时有用。
     // 返回这一步里最大的撞击速度（没撞到就是 0）。
-    float step(const std::optional<vec2>& pull, const Bounds& bounds) {
-        integrate(pull);
+    float step(vec2 mouse, const Bounds& bounds) {
+        integrate(mouse);
         matchShape();
+        preserveArea();
+        limitStretch();
         updateVelocities();
         dampDeformation();
         return collide(bounds);
@@ -118,18 +149,67 @@ public:
     const std::vector<vec2>&  restShape() const { return rest_; }  // 静止形状（相对质心）
 
 private:
+    static float cross(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
+
+    static vec2 rotate(vec2 v, float angle) {
+        float ca = cosf(angle), sa = sinf(angle);
+        return vec2(ca * v.x - sa * v.y, sa * v.x + ca * v.y);
+    }
+
+    // 当前形状相对原形转过的最佳角度
+    float rotation(vec2 c) const {
+        float sd = 0, sc = 0;
+        for (int i = 0; i < cfg::N; i++) {
+            vec2 q = pts_[i].x - c;
+            sd += rest_[i].x * q.x + rest_[i].y * q.y;
+            sc += rest_[i].x * q.y - rest_[i].y * q.x;
+        }
+        return atan2f(sc, sd);
+    }
+
+    // 多边形面积（有向）
+    float area() const {
+        const vec2 c = centroid();
+        float a = 0;
+        for (int i = 0; i < cfg::N; i++)
+            a += cross(pts_[i].x - c, pts_[(i + 1) % cfg::N].x - c);
+        return a * 0.5f;
+    }
+
+    // 抓点的权重（总和为 1）：抓得越靠边，力越集中在附近那段边缘上；抓球心就是整个球一起拖
+    void setGrabWeights(float ringPos, float depth) {
+        float local[cfg::N], sum = 0;
+        for (int i = 0; i < cfg::N; i++) {
+            float d = std::fabs(i - ringPos);
+            d = std::min(d, cfg::N - d);  // 沿圆周的距离
+            local[i] = d < cfg::GRAB_SPREAD ? 0.5f * (1 + cosf(3.14159265f * d / cfg::GRAB_SPREAD)) : 0.0f;
+            sum += local[i];
+        }
+        for (int i = 0; i < cfg::N; i++)
+            grabWeight_[i] = (1 - depth) / cfg::N + depth * local[i] / sum;
+    }
+
+    vec2 grabbedPoint() const {
+        vec2 g(0);
+        for (int i = 0; i < cfg::N; i++) g += pts_[i].x * grabWeight_[i];
+        return g;
+    }
+
     // 外力 + 位置积分
-    void integrate(const std::optional<vec2>& pull) {
-        vec2 acc(0, cfg::GRAVITY);
-        if (pull) {   // 有上限的拉力：鼠标是牵引，不是瞬移。拉力会取代重力
-            vec2 f = (*pull - centroid()) * cfg::GRAB_K * cfg::GRAB_K;
-            float m = glm::length(f);
-            if (m > cfg::GRAB_MAX) f *= cfg::GRAB_MAX / m;
-            acc = f;
+    void integrate(vec2 mouse) {
+        vec2 pull(0);
+        if (grabbed_) {   // 有上限的拉力：鼠标是牵引，不是瞬移。只拉抓住的那一块
+            vec2 target = mouse + rotate(grabOffset_, rotation(centroid()));
+            pull = (target - grabbedPoint()) * cfg::GRAB_K * cfg::GRAB_K;
+            float m = glm::length(pull);
+            if (m > cfg::GRAB_MAX) pull *= cfg::GRAB_MAX / m;
         }
         // 抓住时阻尼加大，防止绕着鼠标来回甩
-        float damp = expf(-(pull ? cfg::DAMP * cfg::GRAB_DAMP_SCALE : cfg::DAMP) * cfg::H);
-        for (auto& p : pts_) {
+        float damp = expf(-(grabbed_ ? cfg::DAMP * cfg::GRAB_DAMP_SCALE : cfg::DAMP) * cfg::H);
+        for (int i = 0; i < cfg::N; i++) {
+            Point& p = pts_[i];
+            vec2 acc(0, cfg::GRAVITY);
+            if (grabbed_) acc += pull * (cfg::N * grabWeight_[i]);  // 整体受到的加速度仍是 pull
             p.v = (p.v + acc * cfg::H) * damp;
             p.prev = p.x;
             p.x += p.v * cfg::H;
@@ -139,16 +219,44 @@ private:
     // 形状匹配：求最佳旋转角，把每个点往“转过的原形”上拉
     void matchShape() {
         vec2 c = centroid();
-        float sd = 0, sc = 0;
+        float angle = rotation(c);
+        // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
+        if (grabbed_) stiff_ = cfg::GRAB_STIFF;
+        else          stiff_ += (cfg::STIFF - stiff_) * cfg::STIFF_RECOVER;
+        vec2 goal[cfg::N], off[cfg::N];  // 目标位置、当前偏离目标多少
         for (int i = 0; i < cfg::N; i++) {
-            vec2 q = pts_[i].x - c;
-            sd += rest_[i].x * q.x + rest_[i].y * q.y;
-            sc += rest_[i].x * q.y - rest_[i].y * q.x;
+            goal[i] = c + rotate(rest_[i], angle);
+            off[i] = pts_[i].x - goal[i];
         }
-        float ang = atan2f(sc, sd), ca = cosf(ang), sa = sinf(ang);
         for (int i = 0; i < cfg::N; i++) {
-            vec2 goal = c + vec2(ca * rest_[i].x - sa * rest_[i].y, sa * rest_[i].x + ca * rest_[i].y);
-            pts_[i].x += (goal - pts_[i].x) * cfg::STIFF;
+            // 偏离量向两个邻居看齐一点：大范围形变基本不受影响，尖刺和打结很快抹掉
+            vec2 neighbors = (off[(i + cfg::N - 1) % cfg::N] + off[(i + 1) % cfg::N]) * 0.5f;
+            pts_[i].x += (neighbors - off[i]) * cfg::SMOOTH;
+            pts_[i].x += (goal[i] - pts_[i].x) * stiff_;
+        }
+    }
+
+    // 面积守恒：沿面积梯度挪动各点，一处被压扁，别处就鼓出来
+    void preserveArea() {
+        vec2 grad[cfg::N];
+        float sum = 0;
+        for (int i = 0; i < cfg::N; i++) {
+            vec2 a = pts_[(i + cfg::N - 1) % cfg::N].x, b = pts_[(i + 1) % cfg::N].x;
+            grad[i] = vec2(b.y - a.y, a.x - b.x) * 0.5f;
+            sum += glm::dot(grad[i], grad[i]);
+        }
+        if (sum <= 0) return;
+        float k = cfg::AREA_STIFF * (area() - restArea_) / sum;
+        for (int i = 0; i < cfg::N; i++) pts_[i].x -= grad[i] * k;
+    }
+
+    void limitStretch() {
+        const vec2 c = centroid();
+        const float maxR = cfg::R * cfg::MAX_STRETCH;
+        for (auto& p : pts_) {
+            vec2 r = p.x - c;
+            float d = glm::length(r);
+            if (d > maxR) p.x = c + r * (maxR / d);
         }
     }
 
@@ -199,6 +307,11 @@ private:
 
     std::vector<Point> pts_;
     std::vector<vec2>  rest_;
+    std::vector<float> grabWeight_;
+    vec2  grabOffset_{ 0 };     // 抓住时鼠标和抓取块中心的偏差（随球一起转）
+    float restArea_ = 0;
+    float stiff_ = cfg::STIFF;  // 当前形状刚度
+    bool  grabbed_ = false;
 };
 
 // ============================================================
@@ -543,7 +656,7 @@ private:
         float impact = simulate(frameDt);
         laugh_.update(impact, frameDt);
         const bool hit = impact > cfg::HIT_IMPACT && renderer_.has(Mood::Hit);  // 没放 hit.png 就不切
-        Mood mood = expression_.update(grabbing_, hit, laugh_.isPlaying(),
+        Mood mood = expression_.update(body_.grabbed(), hit, laugh_.isPlaying(),
                                        glm::length(body_.meanVelocity()), frameDt);
         render(mood);
         window_.endFrame();  // 鼠标回调在这里触发
@@ -551,12 +664,12 @@ private:
 
     // 按固定步长推进物理，返回本帧最大撞击速度
     float simulate(float frameDt) {
-        std::optional<vec2> pull;
-        if (grabbing_) pull = window_.cursorPos();  // 鼠标位置每帧采样一次
+        vec2 mouse(0);
+        if (body_.grabbed()) mouse = window_.cursorPos();  // 鼠标位置每帧采样一次
 
         float impact = 0;
         for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H)
-            impact = std::max(impact, body_.step(pull, bounds_));
+            impact = std::max(impact, body_.step(mouse, bounds_));
         return impact;
     }
 
@@ -568,9 +681,10 @@ private:
         renderer_.draw(buildBallMesh(body_, vec2(x, y)), mood);
     }
 
-    // 只有点在球上才抓得住
+    // 只有点在球上才抓得住，点哪抓哪
     void handleLeftButton(bool pressed) {
-        grabbing_ = pressed && glm::length(window_.cursorPos() - body_.centroid()) < cfg::R;
+        if (pressed) body_.grab(window_.cursorPos());
+        else body_.release();
     }
 
     // 按声明顺序构造、反序析构：window_ 必须排在 renderer_ 之前
@@ -581,7 +695,6 @@ private:
     LaughPlayer   laugh_;
     Expression    expression_;
 
-    bool  grabbing_ = false;
     float pendingTime_ = 0;  // 还没模拟掉的时间
 };
 
