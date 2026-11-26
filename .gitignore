@@ -1,0 +1,14 @@
+# 编译产物和本机依赖
+build/
+out/
+deps/
+*.exe
+*.obj
+*.pdb
+
+# 编辑器
+.vs/
+.vscode/
+
+# 本地备份
+backup-*/
