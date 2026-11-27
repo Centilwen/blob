@@ -2,6 +2,7 @@
 // 物理：二维有限元（三角形单元 + Neo-Hookean 材料），压扁、鼓起、拉长、滚动都是算出来的
 //
 // 开着的时候再运行一次 = 多一个球。所有球在同一个进程里一起算，会互相碰撞。
+// 能开几个按这台电脑实测的速度决定：球越多网格越粗，装不下了就不再生。
 // Esc 关掉当前这个球（最后点过或最后生出来的），全关掉程序结束。
 //
 // 结构（从上到下）：
@@ -26,6 +27,8 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include <dwmapi.h>  // DwmFlush（windows.h 已由 miniaudio 引入）
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>  // 拿窗口句柄，打包挪窗口
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
@@ -67,14 +70,16 @@ constexpr float INNER_DAMP = 0.12f;   // 内部阻尼：吃掉形变振动的能
 constexpr float FRICTION   = 0.9f;    // 贴墙/地面时的切向摩擦
 constexpr float H          = 1.0f / 480.0f; // 固定物理步长：手感不随帧率变化
 constexpr int   SUBSTEP_DIV = 4;      // 每个固定步长细分 (外圈节点数 / 它) 次：显式积分的稳定性要求，调硬材料时改小
-constexpr float MAX_FRAME_DT = 0.1f;  // 单帧最多模拟这么久，卡顿后不会一下子追太多步
+constexpr float MAX_FRAME_DT = 0.05f; // 单帧最多模拟这么久：忙不过来时宁可放慢，也不越追越卡
 constexpr float MAX_STRETCH = 1.5f;   // 节点离质心最远几倍半径：防止拉出窗口被裁掉
+constexpr float SCREEN_CHECK = 0.25f; // 每隔几秒看一次分辨率、任务栏有没有变
 
-// 网格精度（最外圈节点数）：启动时按这台电脑实测的计算速度连续取值，不分档
+// 网格精度（最外圈节点数）：按这台电脑实测的计算速度连续取值，不分档。速度优先：球越多每个球越粗
 constexpr int   DETAIL         = 0;     // 0 = 自动；想固定精度就填一个节点数
 constexpr int   DETAIL_MIN     = 24;
 constexpr int   DETAIL_MAX     = 64;    // 球直径只有 160 像素，再密看不出差别
-constexpr float PHYSICS_BUDGET = 0.05f; // 物理最多占一个 CPU 核心的这个比例（约每帧 0.8 毫秒）
+constexpr float PHYSICS_BUDGET = 0.05f; // 每个球的物理最多占一个 CPU 核心的这个比例（约每帧 0.8 毫秒）
+constexpr float PHYSICS_SHARE  = 0.20f; // 所有球的物理合起来尽量不超过这个比例
 
 // 鼠标拖拽
 constexpr float GRAB_K          = 110.0f;  // 鼠标拉力系数：越大越跟手
@@ -89,9 +94,14 @@ constexpr float GRAB_LOCAL      = 0.7f;    // 拉力有多少集中在抓点附�
 constexpr float GRAB_SOFTEN     = 0.35f;   // 抓住时刚度打几折，才拉得长
 constexpr float STIFF_RECOVER   = 0.01f;   // 松手后每步恢复多少刚度：越大回弹越猛
 
-// 多个球（每多一个球，物理就多占一份 PHYSICS_BUDGET）
-constexpr int   MAX_BALLS       = 6;
-constexpr float BALL_E          = 0.4f;    // 球撞球的弹性
+// 能开几个球：不设固定数目。边跑边量每帧要花的时间，估计加一个球后还装得下才生成。
+// 高刷新率屏幕上球多时，没抓着的球隔帧画（不低于每秒 60 帧），抓着的球始终每帧画
+constexpr float FRAME_LOAD      = 0.6f;    // 按所有球都在动来估，一帧里的活最多占帧时长这么多
+constexpr float OVERLOAD        = 0.85f;   // 实际忙到超过这么多、持续一秒，就把网格再调粗
+constexpr float SPAWN_GAP       = 0.4f;    // 两次生球至少隔几秒，让测量跟上
+
+// 多个球
+constexpr float BALL_E         = 0.4f;    // 球撞球的弹性
 constexpr float BALL_BOUNCE_MIN = 120.0f;  // 靠近速度低于它就不反弹：叠在一起时才不会抖
 constexpr float BALL_MAX_PUSH   = 1.0f;    // 每个细分步最多把重叠顶开几像素，免得一下子炸开
 constexpr float BALL_CORE       = 0.6f;    // 两球圆心近于半径的这么多倍：算陷进去了，整个推开
@@ -126,6 +136,18 @@ constexpr float VOICE_RELEASE = 0.12f;   // 松开后滑回原声的时间
 constexpr float AUTO_LAUGH_LEVEL = 0.35f;  // 抓着时压或拉超过这个程度……
 constexpr float AUTO_LAUGH_HOLD  = 0.25f;  // ……并保持这么久，就自动笑起来（快速甩一下不算）
 
+// 被手里的球压到的另一个球：尖叫一声（超过 AUTO_LAUGH_LEVEL 就笑出来），音调慢慢滑回去
+constexpr float PRESS_DEAD    = 1000.0f;  // 压力（像素/秒²）超过多少开始算
+constexpr float PRESS_FULL    = 8000.0f;  // 多少算压到底
+constexpr float PRESS_SMOOTH  = 0.05f;    // 压力读数的平滑时间（秒）
+constexpr float PRESS_RELEASE = 0.5f;     // 从压到底滑回原声要几秒
+
+// 笑声会传染：一个球自己笑起来时，附近的球可能过一会儿跟着笑（跟着笑的不再往下传）
+constexpr float CATCH_RANGE     = 3.5f * R;  // 圆心距离在这以内算附近
+constexpr float CATCH_CHANCE    = 0.6f;
+constexpr float CATCH_DELAY_MIN = 0.5f, CATCH_DELAY_MAX = 1.2f;  // 过几秒才跟着笑
+constexpr float CATCH_COOLDOWN  = 6.0f;      // 跟着笑过一次后这么久内不再被传染
+
 }  // namespace cfg
 
 // ============================================================
@@ -157,9 +179,8 @@ public:
         touching_.resize(nodes_.size());
     }
 
-    // 在这台电脑上试跑几毫秒，返回物理占用不超过预算的最密网格
-    static int detailForThisMachine() {
-        if (cfg::DETAIL > 0) return cfg::DETAIL;
+    // 在这台电脑上试跑几毫秒，量出“一个单元算一个细分步”要多少秒
+    static double measureUnitCost() {
         using clock = std::chrono::steady_clock;
         SoftBody probe(vec2(0), 32);
         const Bounds room{ -1000, -1000, 1000, 1000, false };
@@ -169,11 +190,48 @@ public:
             for (int i = 0; i < 48; i++) probe.step(vec2(0), vec2(0), room);
             best = std::min(best, std::chrono::duration<double>(clock::now() - start).count());
         }
-        // 算一个单元算一个细分步要多少秒，再按它推算各种密度的占用
-        const double unit = best / (48.0 * probe.substeps_ * probe.elements_.size());
+        return best / (48.0 * probe.substeps_ * probe.elements_.size());
+    }
+
+    // 这种密度的一个球每个固定步要算多少个“单元 × 细分步”
+    static double workPerStep(int rim) { return double(elementCount(rim)) * substepsFor(rim); }
+
+    // 一个球的物理占一个 CPU 核心的多大比例
+    static double costOf(double unit, int rim) { return unit * workPerStep(rim) / cfg::H; }
+
+    // 一个球的物理占用不超过 budget 时最密的网格
+    static int detailFor(double unit, double budget) {
+        if (cfg::DETAIL > 0) return cfg::DETAIL;
         int rim = cfg::DETAIL_MAX;
-        while (rim > cfg::DETAIL_MIN && unit * elementCount(rim) * substepsFor(rim) / cfg::H > cfg::PHYSICS_BUDGET) rim--;
+        while (rim > cfg::DETAIL_MIN && costOf(unit, rim) > budget) rim--;
         return rim;
+    }
+
+    int detail() const { return rim_; }
+
+    // 换一套网格密度（球多了变粗，少了变细）：形状、速度和抓握都保留
+    void setDetail(int rim) {
+        if (rim == rim_) return;
+        const SoftBody old = *this;
+        rim_ = rim;
+        substeps_ = substepsFor(rim);
+        mass_ = 0;
+        nodes_.clear(); elements_.clear(); indices_.clear();
+        buildMesh(vec2(0));
+        force_.assign(nodes_.size(), vec2(0));
+        grabWeight_.assign(nodes_.size(), 0.0f);
+        kicked_.assign(nodes_.size(), char(0));
+        touching_.assign(nodes_.size(), char(0));
+        for (auto& n : nodes_) {  // 新节点在静止形状里落在旧网格哪里，就从那里取现在的位置和速度
+            float s, u;
+            const int e = old.restElement(n.rest, s, u);
+            n.x = old.blend(e, s, u, &Node::x);
+            n.v = old.blend(e, s, u, &Node::v);
+        }
+        if (grabbed_) {
+            grabElement_ = restElement(old.held(&Node::rest), grabS_, grabU_);
+            weighGrab(held(&Node::x));
+        }
     }
 
     // 抓住球上 at 这个位置。没点在球上返回 false
@@ -181,24 +239,20 @@ public:
         const int element = findElement(at, grabS_, grabU_);
         if (element < 0) return false;
         grabElement_ = element;
-        float sum = 0;
-        for (size_t i = 0; i < nodes_.size(); i++) {
-            float d = glm::length(nodes_[i].x - at) / cfg::GRAB_RADIUS;
-            grabWeight_[i] = d < 1 ? nodes_[i].mass * 0.5f * (1 + cosf(3.14159265f * d)) : 0.0f;
-            sum += grabWeight_[i];
-        }
-        // 权重总和为 1：一部分力分给整个球，一部分集中在抓点附近
-        for (size_t i = 0; i < nodes_.size(); i++) {
-            float share = nodes_[i].mass / mass_;
-            float local = sum > 0 ? grabWeight_[i] / sum : share;
-            grabWeight_[i] = (1 - cfg::GRAB_LOCAL) * share + cfg::GRAB_LOCAL * local;
-        }
+        weighGrab(at);
         grabbed_ = true;
         return true;
     }
 
     void release()       { grabbed_ = false; }
     bool grabbed() const { return grabbed_; }
+
+    // 整个球搬到 centre（换分辨率时用）：形状保持，速度清零
+    void teleport(vec2 centre) {
+        const vec2 shift = centre - centroid();
+        for (auto& n : nodes_) { n.x += shift; n.v = vec2(0); }
+        std::fill(kicked_.begin(), kicked_.end(), char(0));
+    }
 
     // 屏幕上这一点是不是压在球身上
     bool contains(vec2 p) const { float s, u; return findElement(p, s, u) >= 0; }
@@ -228,6 +282,14 @@ public:
         return { now / mass_, reach / cfg::R, float(touching) / rim_ };  // 密度为 1，静止面积 = 总质量
     }
 
+    // 上次调用以来，鼠标抓着的别的球压在它身上的力有多大（平均到整个球的加速度，像素/秒²）。
+    // 球很滑，一压就挤出去，所以看力而不看形变
+    float takePressure(float seconds) {
+        const float pressure = seconds > 0 ? pushed_ / (mass_ * seconds) : 0.0f;
+        pushed_ = 0;
+        return pressure;
+    }
+
     // 一起推进时，每个球要的输入和它这一步得到的撞击速度
     struct Pushed {
         SoftBody* body;
@@ -245,6 +307,7 @@ public:
             for (int i = 0; i < count; i++) {
                 balls[i].body->integrate(balls[i].mouse, balls[i].mouseVel, cfg::H / substeps);
                 balls[i].body->limitStretch();
+                if (count > 1) balls[i].body->box_ = balls[i].body->rimBox();
             }
             for (int i = 0; i < count; i++)
                 for (int j = i + 1; j < count; j++) {
@@ -374,10 +437,42 @@ private:
         return atan2f(sc, sd);
     }
 
-    // 按下时点中的那一点现在的位置（传 &Node::x）或速度（传 &Node::v），跟着单元一起变形
-    vec2 held(vec2 Node::* field) const {
-        const Element& e = elements_[grabElement_];
-        return nodes_[e.a].*field * (1 - grabS_ - grabU_) + nodes_[e.b].*field * grabS_ + nodes_[e.c].*field * grabU_;
+    // 单元里坐标 s、u 处的值（传 &Node::x、&Node::v 或 &Node::rest）
+    vec2 blend(int element, float s, float u, vec2 Node::* field) const {
+        const Element& e = elements_[element];
+        return nodes_[e.a].*field * (1 - s - u) + nodes_[e.b].*field * s + nodes_[e.c].*field * u;
+    }
+
+    // 按下时点中的那一点现在的位置或速度，跟着单元一起变形
+    vec2 held(vec2 Node::* field) const { return blend(grabElement_, grabS_, grabU_, field); }
+
+    // 静止形状里 p 所在（或最近）的单元，s、u 是它在单元内的坐标。
+    // 新网格的外圈可能比旧轮廓靠外一点点，这时 s、u 略超出范围，按线性外推
+    int restElement(vec2 p, float& s, float& u) const {
+        int best = 0;
+        float bestInside = -FLT_MAX;
+        for (size_t i = 0; i < elements_.size(); i++) {
+            const Element& e = elements_[i];
+            const vec2 q = e.invDm * (p - nodes_[e.a].rest);
+            const float inside = std::min(std::min(q.x, q.y), 1 - q.x - q.y);
+            if (inside > bestInside) { bestInside = inside; best = (int)i; s = q.x; u = q.y; }
+        }
+        return best;
+    }
+
+    // 拉力分给哪些节点：权重总和为 1，一部分分给整个球，一部分集中在抓点 at 附近
+    void weighGrab(vec2 at) {
+        float sum = 0;
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            float d = glm::length(nodes_[i].x - at) / cfg::GRAB_RADIUS;
+            grabWeight_[i] = d < 1 ? nodes_[i].mass * 0.5f * (1 + cosf(3.14159265f * d)) : 0.0f;
+            sum += grabWeight_[i];
+        }
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            float share = nodes_[i].mass / mass_;
+            float local = sum > 0 ? grabWeight_[i] / sum : share;
+            grabWeight_[i] = (1 - cfg::GRAB_LOCAL) * share + cfg::GRAB_LOCAL * local;
+        }
     }
 
     // 每个单元：由当前形状求变形梯度 F，再按 Neo-Hookean 应力把力分给三个节点
@@ -421,7 +516,9 @@ private:
     struct Box {
         vec2 lo, hi;
         bool has(vec2 p) const { return p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y; }
-        bool overlaps(const Box& o) const { return lo.x <= o.hi.x && o.lo.x <= hi.x && lo.y <= o.hi.y && o.lo.y <= hi.y; }
+        bool overlaps(const Box& o, float slack = 0) const {
+            return lo.x <= o.hi.x + slack && o.lo.x <= hi.x + slack && lo.y <= o.hi.y + slack && o.lo.y <= hi.y + slack;
+        }
     };
 
     Box rimBox() const {
@@ -441,8 +538,10 @@ private:
 
     // 两个球的接触。返回撞击速度
     static float contact(SoftBody& a, SoftBody& b) {
+        // 离得远的不用细看。球多的时候两两配对很多，所以先拿每个细分步算一次的盒子挡掉（留 2 像素余量）
+        if (!a.box_.overlaps(b.box_, 2.0f)) return 0;
         const Box boxB = b.rimBox();
-        if (!a.rimBox().overlaps(boxB)) return 0;  // 离得远，不用细看
+        if (!a.rimBox().overlaps(boxB)) return 0;
         // 圆心都快叠上了（正常撞不到这么深）：整个推开。这时再逐点处理只会越缠越紧
         const vec2 gap = a.rimCentre() - b.rimCentre();
         const float dist = glm::length(gap);
@@ -500,7 +599,11 @@ private:
                 impact = std::max(impact, closing);
                 const float bounce = closing > cfg::BALL_BOUNCE_MIN ? cfg::BALL_E : 0.0f;
                 const vec2 sliding = relative + dir * closing;
-                apply(&Node::v, (dir * (closing * (1 + bounce)) - sliding * grip) * heft);
+                const vec2 impulse = (dir * (closing * (1 + bounce)) - sliding * grip) * heft;
+                apply(&Node::v, impulse);
+                const float strength = glm::length(impulse);  // 只记手里的球给另一个球的力
+                if (q.grabbed_) p.pushed_ += strength;
+                if (p.grabbed_) q.pushed_ += strength;
             }
             p.touching_[i] = q.touching_[e0] = q.touching_[e1] = 1;
         }
@@ -625,7 +728,9 @@ private:
     std::vector<float>    grabWeight_;
     std::vector<char>     kicked_;  // 这次落地里哪些节点已经被跳床踢过
     std::vector<char>     touching_;  // 这一步里哪些节点碰着别的球
-    int   rim_, substeps_;      // 网格密度和每步细分次数（构造时定下）
+    Box   box_{};               // 本细分步外圈的包围盒（球多于一个时才算）
+    float pushed_ = 0;          // 手里的球给过来的冲量大小累计
+    int   rim_, substeps_;      // 网格密度和每步细分次数
     int   grabElement_ = 0;      // 抓住的单元
     float grabS_ = 0, grabU_ = 0;  // 点中位置在该单元内的坐标
     float mass_ = 0;
@@ -637,6 +742,7 @@ private:
 // ============================================================
 // 表情（从上往下第一个符合的生效）：
 //   笑声在播→狂笑（抓着也一样）；被抓→质疑；飞得快→狂笑；刚笑完→质疑；否则呆
+//   电脑装不下更多球时，现有的球一起摆出质疑脸
 // ============================================================
 enum class Mood { Idle, Laugh, Doubt };
 constexpr int MOOD_COUNT = 3;
@@ -657,6 +763,8 @@ public:
         return Mood::Idle;
     }
 
+    void doubt() { doubtTimer_ = cfg::DOUBT_HOLD; }  // 没在笑也没飞的话，质疑一会儿
+
 private:
     float fastTimer_ = 0;
     float doubtTimer_ = 0;
@@ -670,10 +778,10 @@ struct Vertex {
     vec2 uv;
 };
 
-// windowOrigin：窗口左上角的屏幕坐标
-std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin) {
+// windowOrigin、windowSize：窗口左上角的屏幕坐标和实际边长
+std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin, vec2 windowSize) {
     auto ndc = [&](vec2 screen) {
-        vec2 l = (screen - windowOrigin) / cfg::WIN;
+        vec2 l = (screen - windowOrigin) / windowSize;
         return vec2(l.x * 2 - 1, 1 - l.y * 2);
     };
 
@@ -692,19 +800,14 @@ std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin) {
 // ============================================================
 class Renderer {
 public:
-    // 需要当前线程已有 OpenGL 上下文。三角形下标固定不变，顶点每帧更新
-    Renderer(size_t vertexCount, const std::vector<unsigned>& triangles)
-        : indexCount_((GLsizei)triangles.size()) {
+    // 需要当前线程已有 OpenGL 上下文。三角形下标只在换网格时变，顶点每帧更新
+    Renderer(size_t vertexCount, const std::vector<unsigned>& triangles) {
         prog_ = createProgram();
 
         glGenVertexArrays(1, &vao_);
         glGenBuffers(1, &vbo_);
         glGenBuffers(1, &ebo_);
-        glBindVertexArray(vao_);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangles.size() * sizeof(unsigned), triangles.data(), GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
+        setMesh(vertexCount, triangles);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
         glEnableVertexAttribArray(0);
@@ -727,6 +830,16 @@ public:
 
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
+
+    // 换网格（球变粗或变细时）。要在自己的上下文里调
+    void setMesh(size_t vertexCount, const std::vector<unsigned>& triangles) {
+        indexCount_ = (GLsizei)triangles.size();
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangles.size() * sizeof(unsigned), triangles.data(), GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
+    }
 
     // 清成全透明后画出网格（不交换缓冲区）
     void draw(const std::vector<Vertex>& mesh, Mood mood) {
@@ -812,15 +925,19 @@ public:
     Desktop(const Desktop&) = delete;
     Desktop& operator=(const Desktop&) = delete;
 
+    // 现在的主屏：活动范围和刷新率。读不到（正在切换、显示器全关了）返回 false。
     // 主屏工作区 = 屏幕去掉任务栏；它的底边比屏幕底边高，说明任务栏在底部且没隐藏
-    Bounds screenBounds() const {
+    bool screen(Bounds& bounds, int& refreshRate) const {
         GLFWmonitor* mon = glfwGetPrimaryMonitor();
-        int mx, my, wx, wy, ww, wh;
+        const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
+        if (!vm) return false;
+        int mx, my, wx, wy, ww = 0, wh = 0;
         glfwGetMonitorPos(mon, &mx, &my);
         glfwGetMonitorWorkarea(mon, &wx, &wy, &ww, &wh);
-        const GLFWvidmode* vm = glfwGetVideoMode(mon);
-        return { (float)wx, (float)wy, float(wx + ww), float(wy + wh),
-                 (wy + wh) < (my + vm->height) };
+        if (ww < 2 * cfg::R || wh < 2 * cfg::R) return false;
+        bounds = { (float)wx, (float)wy, float(wx + ww), float(wy + wh), (wy + wh) < (my + vm->height) };
+        refreshRate = vm->refreshRate > 0 ? vm->refreshRate : 60;
+        return true;
     }
 
     double time() const { return glfwGetTime(); }
@@ -882,7 +999,39 @@ public:
         return glfwWindowShouldClose(win_) || glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS;
     }
 
-    void moveTo(int x, int y) { glfwSetWindowPos(win_, x, y); }
+    // 窗口左上角现在的屏幕坐标
+    vec2 position() const {
+        int x, y;
+        glfwGetWindowPos(win_, &x, &y);
+        return vec2(x, y);
+    }
+
+    struct Move { OverlayWindow* window; int x, y; };
+
+    // 一次把要挪的窗口全挪到位：打包交给系统比一个个挪快得多（十来个窗口时快两三倍）
+    static void moveAll(const std::vector<Move>& moves) {
+        if (moves.empty()) return;
+        HDWP batch = BeginDeferWindowPos((int)moves.size());
+        for (const Move& m : moves)
+            if (batch) batch = DeferWindowPos(batch, glfwGetWin32Window(m.window->win_), nullptr, m.x, m.y, 0, 0,
+                                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (batch && EndDeferWindowPos(batch)) return;
+        for (const Move& m : moves) glfwSetWindowPos(m.window->win_, m.x, m.y);  // 打包不成就一个个挪
+    }
+
+    // 换分辨率、换缩放比例时系统可能改动窗口大小：改回 side，画面区域跟着实际大小走。
+    // 返回窗口现在的实际大小。要在它的上下文是当前上下文时调
+    vec2 keepSize(int side) {
+        int w = 0, h = 0, fw = 0, fh = 0;
+        glfwGetWindowSize(win_, &w, &h);
+        if (w > 0 && h > 0 && (w != side || h != side)) {
+            glfwSetWindowSize(win_, side, side);
+            glfwGetWindowSize(win_, &w, &h);
+        }
+        glfwGetFramebufferSize(win_, &fw, &fh);
+        glViewport(0, 0, fw, fh);
+        return w > 0 && h > 0 ? vec2((float)w, (float)h) : vec2((float)side);
+    }
 
     void setCursor(CursorShape shape) {
         if (shape == shape_) return;
@@ -929,12 +1078,14 @@ private:
 // ============================================================
 class VoiceSlider {
 public:
-    // 每帧调用一次，返回音调倍率（1 = 原声）
-    float update(const SoftBody::Shape& s, float frameDt) {
+    // 每帧调用一次，返回音调倍率（1 = 原声）。pressed 是手里的球压它有多狠（0~1）
+    float update(const SoftBody::Shape& s, float pressed, float frameDt) {
         // 同一个椭圆可能是压出来的也可能是拉出来的，靠有没有贴着墙或别的球区分
         const float onWall = std::min(s.touch / cfg::TOUCH_FULL, 1.0f);
-        squeeze_ = onWall * ramp(1 - s.area, cfg::SQUEEZE_DEAD, cfg::SQUEEZE_FULL);
-        stretch_ = (1 - onWall) * ramp(s.reach - 1, cfg::STRETCH_DEAD, cfg::STRETCH_FULL);
+        pressed_ = std::max(pressed, pressed_ - frameDt / cfg::PRESS_RELEASE);  // 压完慢慢松
+        squeeze_ = std::max(onWall * ramp(1 - s.area, cfg::SQUEEZE_DEAD, cfg::SQUEEZE_FULL), pressed_);
+        // 刚被压飞出去时的拉长不算数，免得尖叫完立刻变成水牛音
+        stretch_ = pressed_ > 0 ? 0.0f : (1 - onWall) * ramp(s.reach - 1, cfg::STRETCH_DEAD, cfg::STRETCH_FULL);
 
         // 按半音线性滑动（耳朵听音高就是按倍率听的），响应曲线让轻捏也听得出来
         const float target = cfg::SQUEEZE_UP_SEMITONES * powf(squeeze_, cfg::VOICE_CURVE)
@@ -948,12 +1099,13 @@ public:
     // 现在压或拉得有多厉害（0~1）
     float intensity() const { return std::max(squeeze_, stretch_); }
 
-private:
+    // 超过 dead 开始算，到 full 为 1
     static float ramp(float value, float dead, float full) {
         return std::min(std::max((value - dead) / (full - dead), 0.0f), 1.0f);
     }
 
-    float squeeze_ = 0, stretch_ = 0, semitones_ = 0;
+private:
+    float squeeze_ = 0, stretch_ = 0, semitones_ = 0, pressed_ = 0;
 };
 
 // ============================================================
@@ -1058,10 +1210,13 @@ public:
     bool has(int i) const { return loaded_[i]; }
     int  lastShort() const { return lastShort_; }
 
-    // 下面三个是调度用的记录
+    // 下面是调度用的记录
     float    sinceHit = cfg::LAUGH_REHIT_GAP;  // 距上次重撞多久
     float    waiting = 0;                      // 想笑但还没轮到，还愿意等几秒
     unsigned turn = 0;                         // 第几个开口的，越小越早
+    float    catching = 0;                     // 被传染了，再过几秒跟着笑
+    float    immune = 0;                       // 还有几秒内不会再被传染
+    bool     caught = false;                   // 这次想笑是被传染的
 
 private:
     ma_sound sounds_[CLIPS];
@@ -1077,14 +1232,16 @@ private:
 // 球多了以后的规矩（免得吵成一团）：
 //   同时最多 MAX_VOICES 个球出声；手里抓着的球优先，会让最早开口的球收声
 //   两个球不同时开口，错开一点；尽量不放同一段，完整版同一时间只放一份
+//   笑声会传染给附近的球，同样要遵守上面几条
 // ============================================================
 class LaughDirector {
 public:
     struct Singer {
         LaughPlayer* voice;
         float impact;    // 这个球本帧最大撞击速度
-        bool  kneading;  // 抓着用力捏够久了
+        bool  kneading;  // 抓着用力捏够久了，或者正被手里的球使劲压
         bool  grabbed;
+        vec2  at;        // 球心，判断传染距离用
     };
 
     // 每帧调用一次，singers 是现在所有的球
@@ -1097,11 +1254,19 @@ public:
             const bool hit = s.impact > cfg::LAUGH_IMPACT;
             const bool newHit = hit && v.sinceHit > cfg::LAUGH_REHIT_GAP;
             if (hit) v.sinceHit = 0;
+            v.immune = std::max(0.0f, v.immune - frameDt);
+            const bool catchNow = v.catching > 0 && (v.catching -= frameDt) <= 0;
             if (v.singing()) {
                 v.waiting = 0;
+                v.catching = 0;
                 if (newHit && !playing(singers, LaughPlayer::FULL)) v.play(LaughPlayer::FULL);
             } else if (hit || s.kneading) {
                 v.waiting = cfg::LAUGH_WAIT;
+                v.caught = false;
+            } else if (catchNow) {
+                v.waiting = cfg::LAUGH_WAIT;
+                v.caught = true;
+                v.immune = cfg::CATCH_COOLDOWN;
             }
         }
         for (bool grabbedFirst : { true, false })
@@ -1136,9 +1301,23 @@ private:
         v.play(clip);
         v.turn = ++turns_;
         v.waiting = 0;
+        v.catching = 0;
         lastStarter_ = &v;
         sinceStart_ = 0;
+        if (!v.caught) spread(singers, s);
     }
+
+    // 一个球自己笑起来了：附近的球有一定机会过一会儿跟着笑
+    static void spread(const std::vector<Singer>& singers, const Singer& from) {
+        for (const Singer& other : singers) {
+            LaughPlayer& v = *other.voice;
+            if (&v == from.voice || v.singing() || v.catching > 0 || v.immune > 0) continue;
+            if (glm::length(other.at - from.at) > cfg::CATCH_RANGE || random01() > cfg::CATCH_CHANCE) continue;
+            v.catching = cfg::CATCH_DELAY_MIN + (cfg::CATCH_DELAY_MAX - cfg::CATCH_DELAY_MIN) * random01();
+        }
+    }
+
+    static float random01() { return rand() / float(RAND_MAX); }
 
     // 随机挑一段短的：优先挑别的球没在放的，其次不和自己上一段重复。一段都没有返回 -1
     static int pickClip(const std::vector<Singer>& singers, const LaughPlayer& v) {
@@ -1169,14 +1348,27 @@ struct Ball {
 
     ~Ball() { window.makeCurrent(); }  // 贴图和缓冲要在自己的上下文里删
 
-    // 窗口跟着球走，然后画出来
-    void draw(Mood mood) {
+    // 窗口跟着球走（球在正中）。已经在该在的位置返回 false
+    bool wantsMove(OverlayWindow::Move& move) {
         const vec2 corner = body.centroid() - vec2(cfg::WIN * 0.5f);
-        const int x = (int)corner.x, y = (int)corner.y;
+        move = { &window, (int)corner.x, (int)corner.y };
+        const vec2 at = window.position();
+        return move.x != (int)at.x || move.y != (int)at.y;
+    }
+
+    // 画到自己的窗口上。按窗口实际的位置和大小画，系统动过窗口也对得齐
+    void paint(Mood mood) {
         window.makeCurrent();
-        window.moveTo(x, y);
-        renderer.draw(buildBallMesh(body, vec2(x, y)), mood);
+        const vec2 size = window.keepSize((int)cfg::WIN);
+        renderer.draw(buildBallMesh(body, window.position(), size), mood);
         window.present();
+    }
+
+    // 换网格密度
+    void setDetail(int rim) {
+        window.makeCurrent();
+        body.setDetail(rim);
+        renderer.setMesh(body.nodes().size(), body.triangles());
     }
 
     // 按声明顺序构造、反序析构：window 必须排在 renderer 之前
@@ -1188,6 +1380,19 @@ struct Ball {
     Expression    expression;
     float kneadingTime = 0;  // 抓着用力捏/拉了多久
     float impact = 0;        // 本帧最大撞击速度
+    float pressure = 0;      // 手里的球压在它身上的力（平滑过的）
+};
+
+// ============================================================
+// 边跑边量这台电脑算一帧要花多少时间：生新球前靠它估计装不装得下
+// ============================================================
+struct Meter {
+    double unit  = 0;       // 物理：一个单元算一个细分步（秒）
+    double move  = 0.0002;  // 打包挪窗口时每个窗口的份（秒），另有固定开销约 MOVE_FIXED 份
+    double paint = 0.0004;  // 画一个球并交出画面（秒）
+    static constexpr double MOVE_FIXED = 3;  // 一次打包本身相当于挪几个窗口
+    // 变快时跟得快、变慢时跟得慢：偶尔卡一下的样本不该让估计跳上去（真忙不过来另有 watchLoad 兜底）
+    static void mix(double& average, double sample) { average += (sample - average) * (sample < average ? 0.08 : 0.02); }
 };
 
 // ============================================================
@@ -1198,8 +1403,10 @@ public:
     // newBall：再次运行程序时发来的“多生一个球”信号（可以是空）
     explicit App(HANDLE newBall = nullptr)
         : newBall_(newBall),
-          bounds_(desktop_.screenBounds()),
-          detail_(SoftBody::detailForThisMachine()) {
+          unit_(SoftBody::measureUnitCost()) {
+        meter_.unit = unit_;
+        detail_ = detailFor(1);
+        desktop_.screen(bounds_, refresh_);
         spawn();
     }
 
@@ -1217,23 +1424,141 @@ public:
 private:
     // 一帧
     void tick(float frameDt) {
+        const double began = desktop_.time();
         simulate(frameDt);
         updateVoices(frameDt);
-        for (auto& b : balls_)
-            b->draw(b->expression.update(b->body.grabbed(), b->laugh->isPlaying(),
-                                         glm::length(b->body.meanVelocity()), frameDt));
+        drawAll(frameDt);
+        const double busy = desktop_.time() - began;
         desktop_.nextFrame();  // 鼠标回调在这里触发
+        watchLoad(busy, frameDt);
         removeClosed();
-        acceptNewBalls();
+        acceptNewBalls(frameDt);
+        if ((screenCheck_ -= frameDt) <= 0) {
+            screenCheck_ = cfg::SCREEN_CHECK;
+            followScreen();
+        }
         updatePointer();
+    }
+
+    // 先把要动的窗口一起挪到位，再逐个画。球多到每帧画不过来时，
+    // 手里抓着的球照样每帧画（跟手最要紧），其他球轮流画
+    void drawAll(float frameDt) {
+        const int every = paintEvery();
+        frame_++;
+        std::vector<std::pair<Ball*, Mood>> due;
+        std::vector<OverlayWindow::Move> moves;
+        OverlayWindow::Move move;
+        for (size_t i = 0; i < balls_.size(); i++) {
+            Ball& b = *balls_[i];
+            const Mood mood = b.expression.update(b.body.grabbed(), b.laugh->isPlaying(),
+                                                  glm::length(b.body.meanVelocity()), frameDt);
+            if (!b.body.grabbed() && (frame_ + i) % every != 0) continue;
+            due.push_back({ &b, mood });
+            if (b.wantsMove(move)) moves.push_back(move);
+        }
+        const double began = desktop_.time();
+        OverlayWindow::moveAll(moves);
+        const double moved = desktop_.time();
+        for (auto& d : due) d.first->paint(d.second);
+        if (settling_ > 0) return;
+        if (!moves.empty()) Meter::mix(meter_.move, (moved - began) / (moves.size() + Meter::MOVE_FIXED));
+        if (!due.empty()) Meter::mix(meter_.paint, (desktop_.time() - moved) / due.size());
+    }
+
+    // 没抓着的球最多可以几帧画一次：画面仍不低于每秒 60 帧
+    int slowestEvery() const { return std::max(1, (refresh_ + 5) / 60); }
+
+    // 按所有球都在动来估：count 个球、其他球 every 帧画一次时，一帧里的活占帧时长多少
+    double estimateLoad(int count, int detail, int every) const {
+        const double physics = count * SoftBody::costOf(meter_.unit, detail);
+        const double painted = 1 + (count - 1) / double(every);  // 抓着的那个每帧都画
+        const double drawing = (painted + Meter::MOVE_FIXED) * meter_.move + painted * meter_.paint;
+        return physics + drawing * refresh_;
+    }
+
+    // 现在其他球几帧画一次：装得下就每帧画
+    int paintEvery() const {
+        int every = 1;
+        while (every < slowestEvery() && estimateLoad((int)balls_.size(), detail_, every) > cfg::FRAME_LOAD) every++;
+        return every;
+    }
+
+    // count 个球时用多密的网格：每个球一份预算，球多到合起来超过总额就平分总额
+    int detailFor(int count) const {
+        const double budget = std::min(cfg::PHYSICS_BUDGET, cfg::PHYSICS_SHARE / std::max(count, 1));
+        return SoftBody::detailFor(unit_, budget * detailScale_);
+    }
+
+    // 球数或忙闲变了：重新定网格密度，现有的球跟着换
+    void retune(int count) {
+        const int rim = detailFor(count);
+        if (rim != detail_) {
+            detail_ = rim;
+            for (auto& b : balls_) b->setDetail(rim);
+        }
+        settling_ = SETTLE_FRAMES;  // 换网格、开窗口那几帧的耗时不算数
+    }
+
+    // 速度优先：实际忙不过来（比如别的程序抢走了电脑）持续一秒，就把网格再调粗
+    void watchLoad(double busy, float frameDt) {
+        if (settling_ > 0) { settling_--; return; }
+        overload_ = busy * refresh_ > cfg::OVERLOAD ? overload_ + frameDt : 0;
+        if (overload_ < 1 || detail_ <= cfg::DETAIL_MIN) return;
+        overload_ = 0;
+        detailScale_ *= 0.7f;
+        retune((int)balls_.size());
+    }
+
+    // 加一个球以后还装得下吗（其他球的画面降到最低每秒 60 帧也算装得下）
+    bool roomForOneMore() const {
+        const int count = (int)balls_.size() + 1;
+        return estimateLoad(count, detailFor(count), slowestEvery()) <= cfg::FRAME_LOAD;
+    }
+
+    // 分辨率、任务栏或主屏变了（换分辨率、远程桌面连上来……）：换成新的活动范围，球跟着搬过去
+    void followScreen() {
+        Bounds now = bounds_;
+        if (!desktop_.screen(now, refresh_)) return;
+        if (now.left == bounds_.left && now.top == bounds_.top && now.right == bounds_.right
+            && now.bottom == bounds_.bottom && now.trampoline == bounds_.trampoline) return;
+        moveBalls(bounds_, now);
+        bounds_ = now;
+    }
+
+    // 每个球保持它在屏幕上的相对位置（贴地的还贴地）；缩小后挤到一起的先推开，免得一开算就炸开
+    void moveBalls(const Bounds& from, const Bounds& to) {
+        const vec2 fromLo = vec2(from.left, from.top) + cfg::R, fromHi = vec2(from.right, from.bottom) - cfg::R;
+        const vec2 toLo = vec2(to.left, to.top) + cfg::R, toHi = glm::max(vec2(to.right, to.bottom) - cfg::R, toLo);
+        std::vector<vec2> target;
+        for (auto& b : balls_) {
+            b->body.release();  // 屏幕一换，鼠标位置也跳了
+            const vec2 relative = (b->body.centroid() - fromLo) / glm::max(fromHi - fromLo, vec2(1));
+            target.push_back(glm::mix(toLo, toHi, glm::clamp(relative, vec2(0), vec2(1))));
+        }
+        for (int pass = 0; pass < 200; pass++) {
+            bool crowded = false;
+            for (size_t i = 0; i < target.size(); i++)
+                for (size_t j = i + 1; j < target.size(); j++) {
+                    const vec2 gap = target[i] - target[j];
+                    const float d = glm::length(gap);
+                    if (d >= 2 * cfg::R - 0.5f) continue;
+                    const vec2 push = (d > 1e-3f ? gap / d : vec2(1, 0)) * ((2 * cfg::R - d) * 0.5f);
+                    target[i] = glm::clamp(target[i] + push, toLo, toHi);
+                    target[j] = glm::clamp(target[j] - push, toLo, toHi);
+                    crowded = true;
+                }
+            if (!crowded) break;
+        }
+        for (size_t i = 0; i < balls_.size(); i++) balls_[i]->body.teleport(target[i]);
     }
 
     // 添一个球
     void spawn() {
-        if ((int)balls_.size() >= cfg::MAX_BALLS) return;
+        retune((int)balls_.size() + 1);
         balls_.push_back(std::make_unique<Ball>(desktop_, audio_.get(), spawnPosition(), detail_));
         Ball* ball = balls_.back().get();
         ball->window.onLeftButton([this, ball](bool pressed) { handleLeftButton(*ball, pressed); });
+        sinceSpawn_ = 0;
     }
 
     // 在屏幕上半部分找个空位让新球掉下来（第一个球在正中）；挤满了就挑离别人最远的地方
@@ -1254,11 +1579,23 @@ private:
         return best;
     }
 
-    void acceptNewBalls() {
-        while (newBall_ && WaitForSingleObject(newBall_, 0) == WAIT_OBJECT_0) spawn();
+    // 请求排队，一次生一个，隔一会儿再生下一个，让测量跟上。
+    // 电脑装不下了就不生，现有的球摆出质疑脸
+    void acceptNewBalls(float frameDt) {
+        while (newBall_ && WaitForSingleObject(newBall_, 0) == WAIT_OBJECT_0) waiting_++;
+        sinceSpawn_ += frameDt;
+        if (waiting_ == 0 || (!balls_.empty() && sinceSpawn_ < cfg::SPAWN_GAP)) return;
+        if (balls_.empty() || roomForOneMore()) {
+            waiting_--;
+            spawn();
+        } else {
+            waiting_ = 0;
+            for (auto& b : balls_) b->expression.doubt();
+        }
     }
 
     void removeClosed() {
+        const size_t before = balls_.size();
         for (size_t i = 0; i < balls_.size(); ) {
             if (!balls_[i]->window.wantsClose()) { i++; continue; }
             for (auto& b : balls_) b->body.release();  // 关窗时可能正按着鼠标
@@ -1268,6 +1605,10 @@ private:
             gone->laugh->fadeOut();
             farewells_.push_back(std::move(gone->laugh));
         }
+        if (balls_.size() == before || balls_.empty()) return;
+        detailScale_ = 1;  // 球少了，之前因为忙调粗的网格可以重新来过
+        overload_ = 0;
+        retune((int)balls_.size());
     }
 
     // 鼠标不在球上时让那个窗口穿透，点得到后面的东西；压在球上换手指，抓住换四向箭头
@@ -1280,16 +1621,19 @@ private:
         }
     }
 
-    // 笑声：撞击触发；抓着捏或拉得够久也会触发；音调始终跟着各自的形变走
+    // 笑声：撞击触发；抓着捏或拉得够久、被手里的球使劲压也会触发；还会传染。
+    // 音调始终跟着各自受的挤压和拉扯走
     void updateVoices(float frameDt) {
         std::vector<LaughDirector::Singer> singers;
         for (auto& b : balls_) {
-            const float pitch = b->voice.update(b->body.shape(bounds_), frameDt);
+            const float pressed = VoiceSlider::ramp(b->pressure, cfg::PRESS_DEAD, cfg::PRESS_FULL);
+            const float pitch = b->voice.update(b->body.shape(bounds_), pressed, frameDt);
             const bool kneading = b->body.grabbed() && b->voice.intensity() > cfg::AUTO_LAUGH_LEVEL;
             b->kneadingTime = kneading ? b->kneadingTime + frameDt : 0;
             b->laugh->setPitch(pitch);
-            singers.push_back({ b->laugh.get(), b->impact,
-                                b->kneadingTime >= cfg::AUTO_LAUGH_HOLD, b->body.grabbed() });
+            const bool squealing = !b->body.grabbed() && pressed > cfg::AUTO_LAUGH_LEVEL;  // 被压是一瞬间的事，不用等
+            singers.push_back({ b->laugh.get(), b->impact, squealing || b->kneadingTime >= cfg::AUTO_LAUGH_HOLD,
+                                b->body.grabbed(), b->body.centroid() });
         }
         director_.conduct(singers, frameDt);
         farewells_.erase(std::remove_if(farewells_.begin(), farewells_.end(),
@@ -1312,7 +1656,9 @@ private:
             vel = mouseVelocity(desktop_.time(), mouse);
         }
 
-        for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H) {
+        const double began = desktop_.time();
+        int steps = 0;
+        for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H, steps++) {
             // 这一步结束时离采样时刻还差多久：按鼠标速度往回推，让目标在一帧里平滑移动
             const float behind = pendingTime_ - cfg::H;
             const vec2 target = mouse + vel * (cfg::GRAB_LEAD - behind);
@@ -1320,6 +1666,11 @@ private:
             SoftBody::stepTogether(pushed.data(), (int)pushed.size(), bounds_);
             for (size_t i = 0; i < balls_.size(); i++) balls_[i]->impact = std::max(balls_[i]->impact, pushed[i].impact);
         }
+        if (settling_ == 0 && steps > 0 && !balls_.empty())
+            Meter::mix(meter_.unit, (desktop_.time() - began) / (steps * balls_.size() * SoftBody::workPerStep(detail_)));
+        if (steps == 0) return;
+        const float simulated = steps * cfg::H, follow = 1 - expf(-simulated / cfg::PRESS_SMOOTH);
+        for (auto& b : balls_) b->pressure += (b->body.takePressure(simulated) - b->pressure) * follow;
     }
 
     // 鼠标速度按最近约一帧（15 毫秒以上）的位移算：高刷新率屏幕上逐帧相减会忽大忽小
@@ -1348,12 +1699,25 @@ private:
         updatePointer();  // 按下、松开时立刻换光标
     }
 
+    static constexpr int SETTLE_FRAMES = 10;
+
     // 按声明顺序构造、反序析构：desktop_ 和 audio_ 要比所有的球活得久
     Desktop     desktop_;
     AudioEngine audio_;
     HANDLE      newBall_;
-    Bounds      bounds_;
-    int         detail_;  // 网格密度，所有球一样
+    Bounds      bounds_{ 0, 0, 1920, 1080, false };  // 当前屏幕的活动范围
+    int         refresh_ = 60;                       // 当前屏幕刷新率
+    float       screenCheck_ = 0;                    // 过多久再看一次屏幕有没有变
+
+    double unit_;              // 启动时测的物理单位耗时
+    Meter  meter_;             // 运行中测的
+    int    detail_ = 0;        // 网格密度，所有球一样
+    float  detailScale_ = 1;   // 忙不过来时把网格预算打的折
+    float  overload_ = 0;      // 连续忙不过来多久了
+    int    settling_ = 0;      // 还有几帧的耗时不算数
+    int    waiting_ = 0;       // 排队等着生成的球
+    float  sinceSpawn_ = 0;
+    size_t frame_ = 0;         // 轮流画时数帧用
     std::vector<std::unique_ptr<Ball>> balls_;
     std::vector<std::unique_ptr<LaughPlayer>> farewells_;  // 关掉的球留下的、还在淡出的声音
     LaughDirector director_;
@@ -1364,7 +1728,7 @@ private:
 
 int main() {
     // 只让一个进程真正运行：已经开着的话，通知它多生一个球，自己退出
-    HANDLE newBall = CreateSemaphoreW(nullptr, 0, 64, L"Local\\blob-new-ball");
+    HANDLE newBall = CreateSemaphoreW(nullptr, 0, 256, L"Local\\blob-new-ball");
     if (newBall && GetLastError() == ERROR_ALREADY_EXISTS) {
         AllowSetForegroundWindow(ASFW_ANY);  // 让新球的窗口能拿到焦点（Esc 关的就是它）
         ReleaseSemaphore(newBall, 1, nullptr);
