@@ -12,9 +12,9 @@
 //   SoftBody       物理（含球和球的接触）
 //   Expression     表情状态机
 //   buildBallMesh  物理状态 → 网格
-//   Renderer       OpenGL 绘制和贴图
+//   Renderer       OpenGL 离屏绘制和贴图
 //   Desktop        GLFW 生命周期、光标、帧节拍
-//   OverlayWindow  透明窗口与输入
+//   OverlayWindow  透明窗口与输入（系统分层窗口）
 //   VoiceSlider    形变 → 音调（变声滑块）
 //   AudioEngine    共用的声音输出和限幅
 //   LaughPlayer    一个球的笑声
@@ -101,7 +101,7 @@ constexpr float STIFF_RECOVER   = 0.01f;   // 松手后每步恢复多少刚度�
 
 // 能开几个球：不设固定数目。边跑边量每帧要花的时间，估计加一个球后还装得下才生成。
 // 高刷新率屏幕上球多时，没抓着的球隔帧画（不低于每秒 60 帧），抓着的球始终每帧画
-constexpr float FRAME_LOAD      = 0.6f;    // 按所有球都在动来估，一帧里的活最多占帧时长这么多
+constexpr float FRAME_LOAD      = 0.45f;    // 按所有球都在动来估，一帧里的活最多占帧时长这么多（余下留给桌面合成）
 constexpr float OVERLOAD        = 0.85f;   // 实际忙到超过这么多、持续一秒，就把网格再调粗
 constexpr float SPAWN_GAP       = 0.4f;    // 两次生球至少隔几秒，让测量跟上
 
@@ -816,18 +816,36 @@ std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin, vec2 
 }
 
 // ============================================================
-// 渲染：着色器、顶点缓冲和三张表情贴图。每个窗口有自己的一份
+// 渲染：所有球共用一个看不见的 OpenGL 上下文，画到离屏缓冲里，再把像素读出来交给窗口。
+// 不让显卡直接往屏幕窗口上画：有些分辨率和驱动设置下，那样画出来透明部分是黑的。
+// 要在 Desktop 之后构造
 // ============================================================
 class Renderer {
 public:
-    // 需要当前线程已有 OpenGL 上下文。三角形下标只在换网格时变，顶点每帧更新
-    Renderer(size_t vertexCount, const std::vector<unsigned>& triangles) {
-        prog_ = createProgram();
+    Renderer() {
+        glfwDefaultWindowHints();
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        context_ = glfwCreateWindow(16, 16, "blob-renderer", nullptr, nullptr);  // 只借用它的上下文
+        glfwMakeContextCurrent(context_);
+        gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
 
+        glGenFramebuffers(1, &fbo_);
+        glGenRenderbuffers(1, &color_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glBindRenderbuffer(GL_RENDERBUFFER, color_);
+        resize(16);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_);
+
+        prog_ = createProgram();
         glGenVertexArrays(1, &vao_);
         glGenBuffers(1, &vbo_);
         glGenBuffers(1, &ebo_);
-        setMesh(vertexCount, triangles);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
         glEnableVertexAttribArray(0);
@@ -840,40 +858,43 @@ public:
         faces_[(int)Mood::Doubt] = loadTexture("doubt.png");
     }
 
-    ~Renderer() {  // 要在上下文销毁之前析构
+    ~Renderer() {
         glDeleteTextures(MOOD_COUNT, faces_);  // 值为 0 的项会被忽略
         glDeleteBuffers(1, &vbo_);
         glDeleteBuffers(1, &ebo_);
         glDeleteVertexArrays(1, &vao_);
         glDeleteProgram(prog_);
+        glDeleteFramebuffers(1, &fbo_);
+        glDeleteRenderbuffers(1, &color_);
+        glfwDestroyWindow(context_);
     }
 
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    // 换网格（球变粗或变细时）。要在自己的上下文里调
-    void setMesh(size_t vertexCount, const std::vector<unsigned>& triangles) {
-        indexCount_ = (GLsizei)triangles.size();
-        glBindVertexArray(vao_);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangles.size() * sizeof(unsigned), triangles.data(), GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
-    }
-
-    // 清成全透明后画出网格（不交换缓冲区）
-    void draw(const std::vector<Vertex>& mesh, Mood mood) {
+    // 画一个 side×side 的球图写进 pixels：BGRA、预乘过透明度、行序从下往上（系统位图的格式）
+    void draw(const std::vector<Vertex>& mesh, const std::vector<unsigned>& triangles, Mood mood, int side, void* pixels) {
+        if (side != side_) resize(side);
+        glViewport(0, 0, side, side);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(prog_);
         glBindTexture(GL_TEXTURE_2D, faceTexture(mood));
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, mesh.size() * sizeof(Vertex), mesh.data());
-        glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+        glBufferData(GL_ARRAY_BUFFER, mesh.size() * sizeof(Vertex), mesh.data(), GL_STREAM_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangles.size() * sizeof(unsigned), triangles.data(), GL_STREAM_DRAW);
+        glDrawElements(GL_TRIANGLES, (GLsizei)triangles.size(), GL_UNSIGNED_INT, nullptr);
+        glReadPixels(0, 0, side, side, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels);
     }
 
 private:
+    void resize(int side) {
+        side_ = side;
+        glBindRenderbuffer(GL_RENDERBUFFER, color_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, side, side);
+    }
+
     static GLuint compileShader(GLenum type, const char* source) {
         GLuint shader = glCreateShader(type);
         glShaderSource(shader, 1, &source, nullptr);
@@ -954,8 +975,9 @@ void main(){
         return t ? t : faces_[(int)Mood::Idle];
     }
 
-    GLuint prog_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
-    GLsizei indexCount_ = 0;
+    GLFWwindow* context_ = nullptr;
+    GLuint fbo_ = 0, color_ = 0, prog_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
+    int    side_ = 0;                // 离屏缓冲现在的边长
     GLuint faces_[MOOD_COUNT] = {};  // 按 Mood 下标
 };
 
@@ -1020,32 +1042,59 @@ private:
 };
 
 // ============================================================
-// 透明、无边框、置顶的小窗口，连同它的 OpenGL 上下文
+// 透明、无边框、置顶的小窗口（系统的“分层窗口”）：画面和位置一起交给系统合成，
+// 全透明的地方鼠标自动穿过去
 // ============================================================
 class OverlayWindow {
 public:
-    // 造出来先不显示，画好第一帧才露面。造完时它的上下文是当前上下文
+    // 造出来先不显示，第一次 present 才露面
     OverlayWindow(const Desktop& desktop, int size, const char* title) : desktop_(desktop) {
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+        glfwDefaultWindowHints();
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);  // 不带 OpenGL：画面由 Renderer 画好送过来
         glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
         glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
         glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         win_ = glfwCreateWindow(size, size, title, nullptr, nullptr);
-        glfwMakeContextCurrent(win_);
-        glfwSwapInterval(0);  // 节拍交给桌面合成器（见 Desktop::nextFrame）：这种透明窗口上垂直同步可能不生效
-        gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+        hwnd_ = glfwGetWin32Window(win_);
+        SetWindowLongW(hwnd_, GWL_EXSTYLE, GetWindowLongW(hwnd_, GWL_EXSTYLE) | WS_EX_LAYERED);
+        dc_ = CreateCompatibleDC(nullptr);
     }
 
-    ~OverlayWindow() { glfwDestroyWindow(win_); }
+    ~OverlayWindow() {
+        DeleteDC(dc_);
+        if (bitmap_) DeleteObject(bitmap_);
+        glfwDestroyWindow(win_);
+    }
 
     OverlayWindow(const OverlayWindow&) = delete;
     OverlayWindow& operator=(const OverlayWindow&) = delete;
 
-    void makeCurrent() { glfwMakeContextCurrent(win_); }
+    // side×side 的画布（BGRA，行序从下往上）。往里写完以后调 present
+    void* canvas(int side) {
+        if (side != side_) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(info.bmiHeader);
+            info.bmiHeader.biWidth = info.bmiHeader.biHeight = side;  // 高度为正：行序从下往上，和 OpenGL 一致
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            HBITMAP fresh = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
+            SelectObject(dc_, fresh);
+            if (bitmap_) DeleteObject(bitmap_);
+            bitmap_ = fresh;
+            side_ = side;
+        }
+        return pixels_;
+    }
+
+    // 把画布放到屏幕上左上角为 (x, y) 的地方：位置、大小、画面一次换过去
+    void present(int x, int y) {
+        POINT at{ x, y }, from{ 0, 0 };
+        SIZE size{ side_, side_ };
+        BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(hwnd_, nullptr, &at, &size, dc_, &from, 0, &blend, ULW_ALPHA);
+        if (!shown_) { glfwShowWindow(win_); shown_ = true; }
+    }
 
     // 鼠标的屏幕坐标 = 窗口位置 + 窗口内坐标
     vec2 cursorPos() const {
@@ -1058,51 +1107,10 @@ public:
     bool wantsClose() const { return glfwWindowShouldClose(win_) != 0; }                // Alt+F4
     bool escapeDown() const { return glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS; }  // 这个窗口在前台时按着 Esc
 
-    // 窗口左上角现在的屏幕坐标
-    vec2 position() const {
-        int x, y;
-        glfwGetWindowPos(win_, &x, &y);
-        return vec2(x, y);
-    }
-
-    struct Move { OverlayWindow* window; int x, y; };
-
-    // 一次把要挪的窗口全挪到位：打包交给系统比一个个挪快得多（十来个窗口时快两三倍）
-    static void moveAll(const std::vector<Move>& moves) {
-        if (moves.empty()) return;
-        HDWP batch = BeginDeferWindowPos((int)moves.size());
-        for (const Move& m : moves)
-            if (batch) batch = DeferWindowPos(batch, glfwGetWin32Window(m.window->win_), nullptr, m.x, m.y, 0, 0,
-                                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        if (batch && EndDeferWindowPos(batch)) return;
-        for (const Move& m : moves) glfwSetWindowPos(m.window->win_, m.x, m.y);  // 打包不成就一个个挪
-    }
-
-    // 换分辨率、换缩放比例时系统可能改动窗口大小：改回 side，画面区域跟着实际大小走。
-    // 返回窗口现在的实际大小。要在它的上下文是当前上下文时调
-    vec2 keepSize(int side) {
-        int w = 0, h = 0, fw = 0, fh = 0;
-        glfwGetWindowSize(win_, &w, &h);
-        if (w > 0 && h > 0 && (w != side || h != side)) {
-            glfwSetWindowSize(win_, side, side);
-            glfwGetWindowSize(win_, &w, &h);
-        }
-        glfwGetFramebufferSize(win_, &fw, &fh);
-        glViewport(0, 0, fw, fh);
-        return w > 0 && h > 0 ? vec2((float)w, (float)h) : vec2((float)side);
-    }
-
     void setCursor(CursorShape shape) {
         if (shape == shape_) return;
         shape_ = shape;
         glfwSetCursor(win_, desktop_.cursor(shape));
-    }
-
-    // 打开后整个窗口不接鼠标，点击落到后面的东西上
-    void setClickThrough(bool through) {
-        if (through == through_) return;
-        through_ = through;
-        glfwSetWindowAttrib(win_, GLFW_MOUSE_PASSTHROUGH, through ? GLFW_TRUE : GLFW_FALSE);
     }
 
     void onLeftButton(std::function<void(bool pressed)> handler) {
@@ -1115,18 +1123,16 @@ public:
         });
     }
 
-    // 把画好的一帧交出去
-    void present() {
-        glfwSwapBuffers(win_);
-        if (!shown_) { glfwShowWindow(win_); shown_ = true; }
-    }
-
 private:
     const Desktop& desktop_;
     GLFWwindow* win_ = nullptr;
+    HWND    hwnd_ = nullptr;
+    HDC     dc_ = nullptr;        // 装着画布位图的内存设备
+    HBITMAP bitmap_ = nullptr;
+    void*   pixels_ = nullptr;
+    int     side_ = 0;            // 画布边长
     CursorShape shape_ = CursorShape::Arrow;
     bool shown_ = false;
-    bool through_ = false;
     std::function<void(bool)> leftButton_;
 };
 
@@ -1408,7 +1414,7 @@ private:
 };
 
 // ============================================================
-// 一个球身上的全部东西：窗口、身体、贴图、嗓子、表情
+// 一个球身上的全部东西：窗口、身体、嗓子、表情
 // ============================================================
 struct Ball {
     // 缩放倍率 scale 下窗口的边长（像素）
@@ -1417,38 +1423,18 @@ struct Ball {
     Ball(const Desktop& desktop, ma_engine* audio, vec2 position, int detail, float scale)
         : window(desktop, side(scale), "blob"),
           body(position, detail),
-          renderer(body.nodes().size(), body.triangles()),
           laugh(std::make_unique<LaughPlayer>(audio)) {}
 
-    ~Ball() { window.makeCurrent(); }  // 贴图和缓冲要在自己的上下文里删
-
-    // 窗口跟着球走（球在正中）。已经在该在的位置返回 false
-    bool wantsMove(OverlayWindow::Move& move, float scale) {
-        const vec2 corner = body.centroid() * scale - vec2(side(scale) * 0.5f);
-        move = { &window, (int)corner.x, (int)corner.y };
-        const vec2 at = window.position();
-        return move.x != (int)at.x || move.y != (int)at.y;
+    // 画出来放到屏幕上，窗口跟着球走（球在正中）
+    void paint(Renderer& renderer, Mood mood, float scale) {
+        const int size = side(scale);
+        const vec2 corner = glm::floor(body.centroid() * scale - vec2(size * 0.5f));
+        renderer.draw(buildBallMesh(body, corner, vec2((float)size), scale), body.triangles(), mood, size, window.canvas(size));
+        window.present((int)corner.x, (int)corner.y);
     }
 
-    // 画到自己的窗口上。按窗口实际的位置和大小画，系统动过窗口也对得齐
-    void paint(Mood mood, float scale) {
-        window.makeCurrent();
-        const vec2 size = window.keepSize(side(scale));
-        renderer.draw(buildBallMesh(body, window.position(), size, scale), mood);
-        window.present();
-    }
-
-    // 换网格密度
-    void setDetail(int rim) {
-        window.makeCurrent();
-        body.setDetail(rim);
-        renderer.setMesh(body.nodes().size(), body.triangles());
-    }
-
-    // 按声明顺序构造、反序析构：window 必须排在 renderer 之前
     OverlayWindow window;
     SoftBody      body;
-    Renderer      renderer;
     std::unique_ptr<LaughPlayer> laugh;  // 球关掉后它还要活一小会儿，把声音淡出完
     VoiceSlider   voice;
     Expression    expression;
@@ -1462,9 +1448,7 @@ struct Ball {
 // ============================================================
 struct Meter {
     double unit  = 0;       // 物理：一个单元算一个细分步（秒）
-    double move  = 0.0002;  // 打包挪窗口时每个窗口的份（秒），另有固定开销约 MOVE_FIXED 份
-    double paint = 0.0004;  // 画一个球并交出画面（秒）
-    static constexpr double MOVE_FIXED = 3;  // 一次打包本身相当于挪几个窗口
+    double paint = 0.0005;  // 画一个球、读回像素、放到屏幕上（秒）
     // 变快时跟得快、变慢时跟得慢：偶尔卡一下的样本不该让估计跳上去（真忙不过来另有 watchLoad 兜底）
     static void mix(double& average, double sample) { average += (sample - average) * (sample < average ? 0.08 : 0.02); }
 };
@@ -1517,29 +1501,21 @@ private:
         updatePointer();
     }
 
-    // 先把要动的窗口一起挪到位，再逐个画。球多到每帧画不过来时，
-    // 手里抓着的球照样每帧画（跟手最要紧），其他球轮流画
+    // 逐个画。球多到每帧画不过来时，手里抓着的球照样每帧画（跟手最要紧），其他球轮流画
     void drawAll(float frameDt) {
         const int every = paintEvery();
         frame_++;
-        std::vector<std::pair<Ball*, Mood>> due;
-        std::vector<OverlayWindow::Move> moves;
-        OverlayWindow::Move move;
+        const double began = desktop_.time();
+        int painted = 0;
         for (size_t i = 0; i < balls_.size(); i++) {
             Ball& b = *balls_[i];
             const Mood mood = b.expression.update(b.body.grabbed(), b.laugh->isPlaying(),
                                                   glm::length(b.body.meanVelocity()), frameDt);
             if (!b.body.grabbed() && (frame_ + i) % every != 0) continue;
-            due.push_back({ &b, mood });
-            if (b.wantsMove(move, scale_)) moves.push_back(move);
+            b.paint(renderer_, mood, scale_);
+            painted++;
         }
-        const double began = desktop_.time();
-        OverlayWindow::moveAll(moves);
-        const double moved = desktop_.time();
-        for (auto& d : due) d.first->paint(d.second, scale_);
-        if (settling_ > 0) return;
-        if (!moves.empty()) Meter::mix(meter_.move, (moved - began) / (moves.size() + Meter::MOVE_FIXED));
-        if (!due.empty()) Meter::mix(meter_.paint, (desktop_.time() - moved) / due.size());
+        if (settling_ == 0 && painted > 0) Meter::mix(meter_.paint, (desktop_.time() - began) / painted);
     }
 
     // 没抓着的球最多可以几帧画一次：画面仍不低于每秒 60 帧
@@ -1549,8 +1525,7 @@ private:
     double estimateLoad(int count, int detail, int every) const {
         const double physics = count * SoftBody::costOf(meter_.unit, detail);
         const double painted = 1 + (count - 1) / double(every);  // 抓着的那个每帧都画
-        const double drawing = (painted + Meter::MOVE_FIXED) * meter_.move + painted * meter_.paint;
-        return physics + drawing * refresh_;
+        return physics + painted * meter_.paint * refresh_;
     }
 
     // 现在其他球几帧画一次：装得下就每帧画
@@ -1571,9 +1546,9 @@ private:
         const int rim = detailFor(count);
         if (rim != detail_) {
             detail_ = rim;
-            for (auto& b : balls_) b->setDetail(rim);
+            for (auto& b : balls_) b->body.setDetail(rim);
         }
-        settling_ = SETTLE_FRAMES;  // 换网格、开窗口那几帧的耗时不算数
+        settling_ = SETTLE_FRAMES;  // 换网格、生新球那几帧的耗时不算数
     }
 
     // 速度优先：实际忙不过来（比如别的程序抢走了电脑）持续一秒，就把网格再调粗
@@ -1712,12 +1687,11 @@ private:
         retune((int)balls_.size());
     }
 
-    // 鼠标不在球上时让那个窗口穿透，点得到后面的东西；压在球上换手指，抓住换四向箭头
+    // 压在球上换手指，抓住换四向箭头（球外全透明的地方鼠标本来就穿过去）
     void updatePointer() {
         for (auto& b : balls_) {
             const bool held = b->body.grabbed();
             const bool over = held || b->body.contains(cursorIn(b->window));
-            b->window.setClickThrough(!over);
             b->window.setCursor(held ? CursorShape::Move : over ? CursorShape::Hand : CursorShape::Arrow);
         }
     }
@@ -1802,8 +1776,9 @@ private:
 
     static constexpr int SETTLE_FRAMES = 10;
 
-    // 按声明顺序构造、反序析构：desktop_ 和 audio_ 要比所有的球活得久
+    // 按声明顺序构造、反序析构：desktop_、renderer_ 和 audio_ 要比所有的球活得久
     Desktop     desktop_;
+    Renderer    renderer_;
     AudioEngine audio_;
     HANDLE      newBall_;
     Bounds      bounds_{ 0, 0, 1920, 1080, false };  // 当前屏幕的活动范围（物理坐标）
