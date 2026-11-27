@@ -8,7 +8,8 @@
 //   buildBallMesh  物理状态 → 网格
 //   Renderer       OpenGL 绘制和贴图
 //   OverlayWindow  GLFW 透明窗口与输入
-//   LaughPlayer    撞击笑声
+//   VoiceSlider    形变 → 音调（变声滑块）
+//   LaughPlayer    笑声
 //   App            组装以上模块、主循环
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -17,11 +18,15 @@
 #include "stb_image.h"
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include <dwmapi.h>  // DwmFlush（windows.h 已由 miniaudio 引入）
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <functional>
+#include <thread>
 #include <utility>
 #include <vector>
 using glm::vec2;
@@ -52,13 +57,23 @@ constexpr float VMAX       = 4500.0f; // 速度上限，防止跳床无限加速
 constexpr float INNER_DAMP = 0.12f;   // 内部阻尼：吃掉形变振动的能量，越大越像面团、越不弹
 constexpr float FRICTION   = 0.9f;    // 贴墙/地面时的切向摩擦
 constexpr float H          = 1.0f / 480.0f; // 固定物理步长：手感不随帧率变化
-constexpr int   SUBSTEPS   = 8;       // 每个固定步长再细分几次（显式积分的稳定性要求，调硬材料时要加大）
+constexpr int   SUBSTEP_DIV = 4;      // 每个固定步长细分 (外圈节点数 / 它) 次：显式积分的稳定性要求，调硬材料时改小
 constexpr float MAX_FRAME_DT = 0.1f;  // 单帧最多模拟这么久，卡顿后不会一下子追太多步
 constexpr float MAX_STRETCH = 1.5f;   // 节点离质心最远几倍半径：防止拉出窗口被裁掉
 
+// 网格精度（最外圈节点数）：启动时按这台电脑实测的计算速度连续取值，不分档
+constexpr int   DETAIL         = 0;     // 0 = 自动；想固定精度就填一个节点数
+constexpr int   DETAIL_MIN     = 24;
+constexpr int   DETAIL_MAX     = 64;    // 球直径只有 160 像素，再密看不出差别
+constexpr float PHYSICS_BUDGET = 0.05f; // 物理最多占一个 CPU 核心的这个比例（约每帧 0.8 毫秒）
+
 // 鼠标拖拽
-constexpr float GRAB_K          = 40.0f;   // 鼠标拉力系数
-constexpr float GRAB_MAX        = 60000.f; // 鼠标拉力上限（加速度）
+constexpr float GRAB_K          = 110.0f;  // 鼠标拉力系数：越大越跟手
+constexpr float GRAB_ZETA       = 0.7f;    // 相对鼠标速度的阻尼（0 = 像橡皮筋来回晃，1 = 几乎不晃）
+constexpr float GRAB_MAX        = 120000.f;// 鼠标拉力上限（加速度）：越大按墙按得越狠
+constexpr float GRAB_LEAD       = 0.012f;  // 按鼠标速度提前瞄准多少秒，抵消显示延迟（越大急停时冲过头越多）
+constexpr float GRAB_VEL_MAX    = 6000.f;  // 鼠标速度超过它按它算（防止瞬移时猛拽）
+constexpr float GRAB_VEL_WINDOW = 0.015f;  // 鼠标速度按最近这么长时间（秒）的位移算
 constexpr float GRAB_DAMP_SCALE = 8.0f;    // 抓住时阻尼放大倍数
 constexpr float GRAB_RADIUS     = 60.0f;   // 抓点周围多大一块被主要拉动
 constexpr float GRAB_LOCAL      = 0.7f;    // 拉力有多少集中在抓点附近（0 = 整个球平移）
@@ -73,8 +88,20 @@ constexpr float DOUBT_HOLD = 1.2f;    // 笑完以后质疑脸保持几秒
 // 音效
 constexpr float LAUGH_IMPACT      = 2800.0f; // 撞击速度超过它才笑（节点速度比整球快，门槛相应高一些）
 constexpr float LAUGH_REHIT_GAP   = 0.3f;    // 隔这么久再撞才算“又撞了一次”（一次碰撞会跨好几帧）
-constexpr float LAUGH_PITCH_MIN   = 0.9f;    // 音调在 [MIN, MIN + RANGE] 里随机
+constexpr float LAUGH_PITCH_MIN   = 0.9f;    // 每段笑声的基础音调在 [MIN, MIN + RANGE] 里随机
 constexpr float LAUGH_PITCH_RANGE = 0.25f;
+
+// 变声滑块：球的形变实时控制音调（语速跟着一起变）。单位是半音，12 个半音 = 音调翻倍
+constexpr float SQUEEZE_UP_SEMITONES   = 15.0f;  // 压到底升几个半音（2.4 倍，小孩音）
+constexpr float STRETCH_DOWN_SEMITONES = 14.0f;  // 拉到底降几个半音（0.45 倍，水牛音）
+constexpr float SQUEEZE_DEAD = 0.02f, SQUEEZE_FULL = 0.26f;  // 面积缩小多少开始算、多少算压到底
+constexpr float STRETCH_DEAD = 0.08f, STRETCH_FULL = 0.45f;  // 最远处伸出半径多少开始算、多少算拉到底
+constexpr float TOUCH_FULL   = 0.2f;     // 外圈有这么多节点贴墙，就完全按“挤压”算
+constexpr float VOICE_CURVE  = 0.7f;     // 响应曲线：小于 1 时轻轻一捏就有明显变化
+constexpr float VOICE_ATTACK = 0.06f;    // 音调跟上形变的时间（秒）：太小会一跳一跳的
+constexpr float VOICE_RELEASE = 0.12f;   // 松开后滑回原声的时间
+constexpr float AUTO_LAUGH_LEVEL = 0.35f;  // 抓着时压或拉超过这个程度……
+constexpr float AUTO_LAUGH_HOLD  = 0.25f;  // ……并保持这么久，就自动笑起来（快速甩一下不算）
 
 }  // namespace cfg
 
@@ -98,16 +125,38 @@ public:
         float mass;
     };
 
-    explicit SoftBody(vec2 center) {
+    // rim：最外圈节点数，决定网格多密
+    SoftBody(vec2 center, int rim) : rim_(rim), substeps_(substepsFor(rim)) {
         buildMesh(center);
         force_.resize(nodes_.size());
         grabWeight_.resize(nodes_.size());
         kicked_.resize(nodes_.size());
     }
 
+    // 在这台电脑上试跑几毫秒，返回物理占用不超过预算的最密网格
+    static int detailForThisMachine() {
+        if (cfg::DETAIL > 0) return cfg::DETAIL;
+        using clock = std::chrono::steady_clock;
+        SoftBody probe(vec2(0), 32);
+        const Bounds room{ -1000, -1000, 1000, 1000, false };
+        double best = 1e9;
+        for (int run = 0; run < 12; run++) {  // 取最快的一次：开头 CPU 可能还没升频
+            const auto start = clock::now();
+            for (int i = 0; i < 48; i++) probe.step(vec2(0), vec2(0), room);
+            best = std::min(best, std::chrono::duration<double>(clock::now() - start).count());
+        }
+        // 算一个单元算一个细分步要多少秒，再按它推算各种密度的占用
+        const double unit = best / (48.0 * probe.substeps_ * probe.elements_.size());
+        int rim = cfg::DETAIL_MAX;
+        while (rim > cfg::DETAIL_MIN && unit * elementCount(rim) * substepsFor(rim) / cfg::H > cfg::PHYSICS_BUDGET) rim--;
+        return rim;
+    }
+
     // 抓住球上 at 这个位置。没点在球上返回 false
     bool grab(vec2 at) {
-        if (!contains(at)) return false;
+        const int element = findElement(at, grabS_, grabU_);
+        if (element < 0) return false;
+        grabElement_ = element;
         float sum = 0;
         for (size_t i = 0; i < nodes_.size(); i++) {
             float d = glm::length(nodes_[i].x - at) / cfg::GRAB_RADIUS;
@@ -120,7 +169,6 @@ public:
             float local = sum > 0 ? grabWeight_[i] / sum : share;
             grabWeight_[i] = (1 - cfg::GRAB_LOCAL) * share + cfg::GRAB_LOCAL * local;
         }
-        grabOffset_ = rotate(grabbedPoint() - at, -rotation(centroid()));
         grabbed_ = true;
         return true;
     }
@@ -128,16 +176,43 @@ public:
     void release()       { grabbed_ = false; }
     bool grabbed() const { return grabbed_; }
 
-    // 推进一个固定步长 cfg::H。mouse 只在抓住时有用。
+    // 屏幕上这一点是不是压在球身上
+    bool contains(vec2 p) const { float s, u; return findElement(p, s, u) >= 0; }
+
+    // 当前形变，给变声用
+    struct Shape {
+        float area;   // 面积是静止时的几倍（<1 被压缩）
+        float reach;  // 外圈离质心最远处是半径的几倍（>1 被拉长）
+        float touch;  // 外圈节点贴着墙的比例
+    };
+
+    Shape shape(const Bounds& b) const {
+        float now = 0;
+        for (auto& e : elements_) {
+            vec2 o = nodes_[e.a].x;
+            now += 0.5f * cross(nodes_[e.b].x - o, nodes_[e.c].x - o);
+        }
+        const vec2 c = centroid();
+        float reach = 0;
+        int touching = 0;
+        for (size_t i = nodes_.size() - rim_; i < nodes_.size(); i++) {
+            const vec2 p = nodes_[i].x;
+            reach = std::max(reach, glm::length(p - c));
+            touching += p.x <= b.left + 0.5f || p.x >= b.right - 0.5f || p.y <= b.top + 0.5f || p.y >= b.bottom - 0.5f;
+        }
+        return { now / mass_, reach / cfg::R, float(touching) / rim_ };  // 密度为 1，静止面积 = 总质量
+    }
+
+    // 推进一个固定步长 cfg::H。mouse（目标位置）和 mouseVel 只在抓住时有用。
     // 返回这一步里最大的撞击速度（没撞到就是 0）。
-    float step(vec2 mouse, const Bounds& bounds) {
+    float step(vec2 mouse, vec2 mouseVel, const Bounds& bounds) {
         // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
         if (grabbed_) stiff_ = cfg::GRAB_SOFTEN;
         else          stiff_ += (1 - stiff_) * cfg::STIFF_RECOVER;
 
         float impact = 0;
-        for (int s = 0; s < cfg::SUBSTEPS; s++) {  // 显式积分要用小步长才稳定
-            integrate(mouse, cfg::H / cfg::SUBSTEPS);
+        for (int s = 0; s < substeps_; s++) {  // 显式积分要用小步长才稳定
+            integrate(mouse, mouseVel, cfg::H / substeps_);
             limitStretch();
             impact = std::max(impact, collide(bounds));
         }
@@ -180,13 +255,28 @@ private:
         return vec2(ca * v.x - sa * v.y, sa * v.x + ca * v.y);
     }
 
-    static constexpr int RIM = 32;  // 最外圈节点数，排在 nodes_ 末尾
+    static int substepsFor(int rim) { return (rim + cfg::SUBSTEP_DIV - 1) / cfg::SUBSTEP_DIV; }
 
-    // 同心圆环布点，相邻两环之间连成三角形
+    // 从圆心到外圈每一环放几个节点。环距和节点间距大致相等（rim = 32 时是 1、8、14、20、26、32）
+    static std::vector<int> ringCounts(int rim) {
+        const int rings = std::max(3, (int)lroundf(rim / 6.2831853f));
+        std::vector<int> count{ 1 };
+        for (int k = 1; k <= rings; k++) count.push_back((int)lroundf(2 + (rim - 2) * (float)k / rings));
+        return count;
+    }
+
+    static int elementCount(int rim) {
+        const std::vector<int> count = ringCounts(rim);
+        int total = count[1];
+        for (size_t k = 1; k + 1 < count.size(); k++) total += count[k] + count[k + 1];
+        return total;
+    }
+
+    // 同心圆环布点，相邻两环之间连成三角形。最外圈节点排在 nodes_ 末尾
     void buildMesh(vec2 center) {
-        constexpr int RINGS = 6;
-        constexpr int COUNT[RINGS] = { 1, 8, 14, 20, 26, RIM };
-        unsigned start[RINGS];
+        const std::vector<int> COUNT = ringCounts(rim_);
+        const int RINGS = (int)COUNT.size();
+        std::vector<unsigned> start(RINGS);
         for (int k = 0; k < RINGS; k++) {
             start[k] = (unsigned)nodes_.size();
             float radius = cfg::R * k / (RINGS - 1);
@@ -220,15 +310,18 @@ private:
         mass_ += area;
     }
 
-    bool contains(vec2 p) const {
-        for (auto& e : elements_) {
+    // p 落在哪个单元里，s、u 是它在单元内的坐标；都不在返回 -1
+    int findElement(vec2 p, float& s, float& u) const {
+        for (size_t i = 0; i < elements_.size(); i++) {
+            const Element& e = elements_[i];
             vec2 a = nodes_[e.a].x, b = nodes_[e.b].x - a, c = nodes_[e.c].x - a, q = p - a;
             float det = cross(b, c);
             if (std::fabs(det) < 1e-6f) continue;
-            float s = cross(q, c) / det, u = cross(b, q) / det;
-            if (s >= 0 && u >= 0 && s + u <= 1) return true;
+            s = cross(q, c) / det;
+            u = cross(b, q) / det;
+            if (s >= 0 && u >= 0 && s + u <= 1) return (int)i;
         }
-        return false;
+        return -1;
     }
 
     // 当前形状相对原形转过的最佳角度
@@ -242,10 +335,10 @@ private:
         return atan2f(sc, sd);
     }
 
-    vec2 grabbedPoint() const {
-        vec2 g(0);
-        for (size_t i = 0; i < nodes_.size(); i++) g += nodes_[i].x * grabWeight_[i];
-        return g;
+    // 按下时点中的那一点现在的位置（传 &Node::x）或速度（传 &Node::v），跟着单元一起变形
+    vec2 held(vec2 Node::* field) const {
+        const Element& e = elements_[grabElement_];
+        return nodes_[e.a].*field * (1 - grabS_ - grabU_) + nodes_[e.b].*field * grabS_ + nodes_[e.c].*field * grabU_;
     }
 
     // 每个单元：由当前形状求变形梯度 F，再按 Neo-Hookean 应力把力分给三个节点
@@ -268,14 +361,15 @@ private:
     }
 
     // 内力 + 外力，显式积分
-    void integrate(vec2 mouse, float dt) {
+    void integrate(vec2 mouse, vec2 mouseVel, float dt) {
         std::fill(force_.begin(), force_.end(), vec2(0));
         addElasticForces();
 
         vec2 pull(0);
         if (grabbed_) {   // 有上限的拉力：鼠标是牵引，不是瞬移。只主要拉抓住的那一块
-            vec2 target = mouse + rotate(grabOffset_, rotation(centroid()));
-            pull = (target - grabbedPoint()) * cfg::GRAB_K * cfg::GRAB_K;
+            // 位置差决定往哪拉，速度差负责跟上鼠标并刹住（不看速度的话快速拖动会越甩越落后）
+            pull = (mouse - held(&Node::x)) * cfg::GRAB_K * cfg::GRAB_K
+                 + (mouseVel - held(&Node::v)) * (2 * cfg::GRAB_ZETA * cfg::GRAB_K);
             float m = glm::length(pull);
             if (m > cfg::GRAB_MAX) pull *= cfg::GRAB_MAX / m;
         }
@@ -301,7 +395,7 @@ private:
                 angle[id[k]] += atan2f(cross(u, v), glm::dot(u, v));
             }
         }
-        for (size_t i = 0; i + RIM < nodes_.size(); i++)
+        for (size_t i = 0; i + rim_ < nodes_.size(); i++)
             if (std::fabs(angle[i] - 6.2831853f) > 1.0f) return true;
         return false;
     }
@@ -349,7 +443,7 @@ private:
     // 碰撞 + 限速，返回最大撞击速度
     float collide(const Bounds& b) {
         using cfg::WALL_E;
-        const float friction = powf(cfg::FRICTION, 1.0f / cfg::SUBSTEPS);
+        const float friction = powf(cfg::FRICTION, 1.0f / substeps_);
         // 跳床只弹正在下落的球（看整体速度，单个节点的抖动不算），
         // 每次落地每个节点只踢一次，否则能量会越攒越多
         const float fall = meanVelocity().y;
@@ -383,7 +477,9 @@ private:
     std::vector<vec2>     force_;
     std::vector<float>    grabWeight_;
     std::vector<char>     kicked_;  // 这次落地里哪些节点已经被跳床踢过
-    vec2  grabOffset_{ 0 };  // 抓住时鼠标和抓取块中心的偏差（随球一起转）
+    int   rim_, substeps_;       // 网格密度和每步细分次数（构造时定下）
+    int   grabElement_ = 0;      // 抓住的单元
+    float grabS_ = 0, grabU_ = 0;  // 点中位置在该单元内的坐标
     float mass_ = 0;
     float stiff_ = 1;        // 当前刚度倍率
     int   stepsSinceCheck_ = 0, woundCount_ = 0;
@@ -392,7 +488,7 @@ private:
 
 // ============================================================
 // 表情（从上往下第一个符合的生效）：
-//   被抓→质疑；笑声在播或飞得快→狂笑；刚笑完→质疑；否则呆
+//   笑声在播→狂笑（抓着也一样）；被抓→质疑；飞得快→狂笑；刚笑完→质疑；否则呆
 // ============================================================
 enum class Mood { Idle, Laugh, Doubt };
 constexpr int MOOD_COUNT = 3;
@@ -406,6 +502,7 @@ public:
         const bool laughing = soundPlaying || fastTimer_ > 0;
         doubtTimer_ = laughing ? cfg::DOUBT_HOLD : std::max(0.0f, doubtTimer_ - frameDt);
 
+        if (soundPlaying)    return Mood::Laugh;
         if (grabbed)         return Mood::Doubt;
         if (laughing)        return Mood::Laugh;
         if (doubtTimer_ > 0) return Mood::Doubt;
@@ -552,6 +649,8 @@ void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
 // ============================================================
 // 透明、无边框、置顶的小窗口。GLFW 和 OpenGL 上下文的生命周期都在这里
 // ============================================================
+enum class CursorShape { Arrow, Hand, Move };  // 都用系统自带光标，跟随用户的光标主题
+
 class OverlayWindow {
 public:
     OverlayWindow(int size, const char* title) {
@@ -565,11 +664,13 @@ public:
         glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
         win_ = glfwCreateWindow(size, size, title, nullptr, nullptr);
         glfwMakeContextCurrent(win_);
-        glfwSwapInterval(1);
+        glfwSwapInterval(0);  // 节拍交给桌面合成器（见 endFrame）：这种透明窗口上垂直同步可能不生效
         gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+        hand_ = glfwCreateStandardCursor(GLFW_POINTING_HAND_CURSOR);
+        move_ = glfwCreateStandardCursor(GLFW_RESIZE_ALL_CURSOR);
     }
 
-    ~OverlayWindow() { glfwTerminate(); }
+    ~OverlayWindow() { glfwTerminate(); }  // 光标也在这里一起释放
 
     OverlayWindow(const OverlayWindow&) = delete;
     OverlayWindow& operator=(const OverlayWindow&) = delete;
@@ -597,6 +698,12 @@ public:
     bool   shouldClose() const { return glfwWindowShouldClose(win_) != 0; }
     void   moveTo(int x, int y) { glfwSetWindowPos(win_, x, y); }
 
+    void setCursor(CursorShape shape) {
+        if (shape == shape_) return;
+        shape_ = shape;
+        glfwSetCursor(win_, shape == CursorShape::Hand ? hand_ : shape == CursorShape::Move ? move_ : nullptr);
+    }
+
     void onLeftButton(std::function<void(bool pressed)> handler) {
         leftButton_ = std::move(handler);
         glfwSetWindowUserPointer(win_, this);
@@ -610,13 +717,52 @@ public:
     // 交换缓冲区、处理事件、Esc 退出
     void endFrame() {
         glfwSwapBuffers(win_);
+        // 等桌面合成器刷新一次：每个屏幕刷新周期只画一帧，不空转，也不攒帧
+        if (FAILED(DwmFlush())) std::this_thread::sleep_for(std::chrono::milliseconds(8));
         glfwPollEvents();
         if (glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS) glfwSetWindowShouldClose(win_, 1);
     }
 
 private:
     GLFWwindow* win_ = nullptr;
+    GLFWcursor* hand_ = nullptr;
+    GLFWcursor* move_ = nullptr;
+    CursorShape shape_ = CursorShape::Arrow;
     std::function<void(bool)> leftButton_;
+};
+
+// ============================================================
+// 变声滑块：一个由形变推动的“滑动变阻器”。
+// 物理上东西越小、绷得越紧，振动频率越高，所以：压扁（面积缩小）往上滑，拉长往下滑。
+// 幅度是故意夸张过的。
+// ============================================================
+class VoiceSlider {
+public:
+    // 每帧调用一次，返回音调倍率（1 = 原声）
+    float update(const SoftBody::Shape& s, float frameDt) {
+        // 同一个椭圆可能是压出来的也可能是拉出来的，靠贴没贴墙区分
+        const float onWall = std::min(s.touch / cfg::TOUCH_FULL, 1.0f);
+        squeeze_ = onWall * ramp(1 - s.area, cfg::SQUEEZE_DEAD, cfg::SQUEEZE_FULL);
+        stretch_ = (1 - onWall) * ramp(s.reach - 1, cfg::STRETCH_DEAD, cfg::STRETCH_FULL);
+
+        // 按半音线性滑动（耳朵听音高就是按倍率听的），响应曲线让轻捏也听得出来
+        const float target = cfg::SQUEEZE_UP_SEMITONES * powf(squeeze_, cfg::VOICE_CURVE)
+                           - cfg::STRETCH_DOWN_SEMITONES * powf(stretch_, cfg::VOICE_CURVE);
+        // 跟上形变要快，回到原声慢一点，听起来像滑下来
+        const float tau = std::fabs(target) > std::fabs(semitones_) ? cfg::VOICE_ATTACK : cfg::VOICE_RELEASE;
+        semitones_ += (target - semitones_) * (1 - expf(-frameDt / tau));
+        return powf(2.0f, semitones_ / 12.0f);
+    }
+
+    // 现在压或拉得有多厉害（0~1）
+    float intensity() const { return std::max(squeeze_, stretch_); }
+
+private:
+    static float ramp(float value, float dead, float full) {
+        return std::min(std::max((value - dead) / (full - dead), 0.0f), 1.0f);
+    }
+
+    float squeeze_ = 0, stretch_ = 0, semitones_ = 0;
 };
 
 // ============================================================
@@ -653,6 +799,18 @@ public:
         else if (newHit)  playFull();
     }
 
+    // 没在笑就起一段（捏球时用）
+    void playIfSilent() {
+        if (!isPlaying()) playShort();
+    }
+
+    // 实时变声：正在播的声音立刻跟着变
+    void setPitch(float scale) {
+        scale_ = scale;
+        for (int i = 0; i < CLIPS; i++)
+            if (loaded_[i]) ma_sound_set_pitch(&sounds_[i], base_[i] * scale_);
+    }
+
     bool isPlaying() const {
         for (int i = 0; i < CLIPS; i++)
             if (loaded_[i] && ma_sound_is_playing(&sounds_[i])) return true;
@@ -681,9 +839,10 @@ private:
         start(FULL);
     }
 
-    // 随机音调从头播放
+    // 随机基础音调，从头播放
     void start(int i) {
-        ma_sound_set_pitch(&sounds_[i], cfg::LAUGH_PITCH_MIN + cfg::LAUGH_PITCH_RANGE * (rand() / float(RAND_MAX)));
+        base_[i] = cfg::LAUGH_PITCH_MIN + cfg::LAUGH_PITCH_RANGE * (rand() / float(RAND_MAX));
+        ma_sound_set_pitch(&sounds_[i], base_[i] * scale_);
         ma_sound_seek_to_pcm_frame(&sounds_[i], 0);
         ma_sound_start(&sounds_[i]);
     }
@@ -691,6 +850,8 @@ private:
     ma_engine engine_;
     ma_sound  sounds_[CLIPS];
     bool      loaded_[CLIPS] = {};
+    float     base_[CLIPS] = { 1, 1, 1, 1 };             // 每段这次播放的基础音调
+    float     scale_ = 1;                                // 变声滑块给的倍率
     bool      engineReady_ = false;
     int       last_ = -1;                                // 上一次播的短段
     float     sinceHit_ = cfg::LAUGH_REHIT_GAP;          // 距上次重撞多久
@@ -704,7 +865,7 @@ public:
     App()
         : window_((int)cfg::WIN, "blob"),
           bounds_(window_.screenBounds()),
-          body_(startPosition(bounds_)),
+          body_(startPosition(bounds_), SoftBody::detailForThisMachine()),
           renderer_(body_.nodes().size(), body_.triangles()) {
         window_.onLeftButton([this](bool pressed) { handleLeftButton(pressed); });
     }
@@ -729,22 +890,59 @@ private:
     // 一帧
     void tick(float frameDt) {
         float impact = simulate(frameDt);
-        laugh_.update(impact, frameDt);
+        updateVoice(impact, frameDt);
         Mood mood = expression_.update(body_.grabbed(), laugh_.isPlaying(),
                                        glm::length(body_.meanVelocity()), frameDt);
         render(mood);
+        updateCursor();
         window_.endFrame();  // 鼠标回调在这里触发
+    }
+
+    // 笑声：撞击触发；抓着捏或拉得够久也会触发；音调始终跟着形变走
+    void updateVoice(float impact, float frameDt) {
+        const float pitch = voice_.update(body_.shape(bounds_), frameDt);
+        const bool kneading = body_.grabbed() && voice_.intensity() > cfg::AUTO_LAUGH_LEVEL;
+        kneadingTime_ = kneading ? kneadingTime_ + frameDt : 0;
+
+        laugh_.setPitch(pitch);
+        laugh_.update(impact, frameDt);
+        if (kneadingTime_ >= cfg::AUTO_LAUGH_HOLD) laugh_.playIfSilent();
+    }
+
+    // 压在球上换成手指，抓住时换成四向移动箭头；球外的透明区域保持普通箭头
+    void updateCursor() {
+        if (body_.grabbed()) window_.setCursor(CursorShape::Move);
+        else window_.setCursor(body_.contains(window_.cursorPos()) ? CursorShape::Hand : CursorShape::Arrow);
     }
 
     // 按固定步长推进物理，返回本帧最大撞击速度
     float simulate(float frameDt) {
-        vec2 mouse(0);
-        if (body_.grabbed()) mouse = window_.cursorPos();  // 鼠标位置每帧采样一次
+        vec2 mouse(0), vel(0);
+        if (body_.grabbed()) {
+            mouse = window_.cursorPos();  // 鼠标位置每帧采样一次
+            vel = mouseVelocity(window_.time(), mouse);
+        }
 
         float impact = 0;
-        for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H)
-            impact = std::max(impact, body_.step(mouse, bounds_));
+        for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H) {
+            // 这一步结束时离采样时刻还差多久：按鼠标速度往回推，让目标在一帧里平滑移动
+            const float behind = pendingTime_ - cfg::H;
+            const vec2 target = mouse + vel * (cfg::GRAB_LEAD - behind);
+            impact = std::max(impact, body_.step(target, vel, bounds_));
+        }
         return impact;
+    }
+
+    // 鼠标速度按最近约一帧（15 毫秒以上）的位移算：高刷新率屏幕上逐帧相减会忽大忽小
+    vec2 mouseVelocity(double now, vec2 mouse) {
+        trail_.push_back({ now, mouse });
+        while (trail_.size() > 2 && now - trail_[1].first >= cfg::GRAB_VEL_WINDOW) trail_.pop_front();
+        const float span = float(now - trail_.front().first);
+        if (span <= 0) return vec2(0);
+        vec2 vel = (mouse - trail_.front().second) / span;
+        const float speed = glm::length(vel);
+        if (speed > cfg::GRAB_VEL_MAX) vel *= cfg::GRAB_VEL_MAX / speed;
+        return vel;
     }
 
     // 窗口跟着球走，然后画出来
@@ -757,8 +955,14 @@ private:
 
     // 只有点在球上才抓得住，点哪抓哪
     void handleLeftButton(bool pressed) {
-        if (pressed) body_.grab(window_.cursorPos());
-        else body_.release();
+        if (pressed) {
+            const vec2 mouse = window_.cursorPos();
+            trail_.assign(1, { window_.time(), mouse });
+            body_.grab(mouse);
+        } else {
+            body_.release();
+        }
+        updateCursor();  // 按下、松开时立刻换光标
     }
 
     // 按声明顺序构造、反序析构：window_ 必须排在 renderer_ 之前
@@ -767,9 +971,12 @@ private:
     SoftBody      body_;
     Renderer      renderer_;
     LaughPlayer   laugh_;
+    VoiceSlider   voice_;
     Expression    expression_;
+    float kneadingTime_ = 0;  // 抓着用力捏/拉了多久
 
     float pendingTime_ = 0;  // 还没模拟掉的时间
+    std::deque<std::pair<double, vec2>> trail_;  // 抓住时最近一小段鼠标轨迹（时间、位置）
 };
 
 int main() {

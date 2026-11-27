@@ -8,7 +8,7 @@ find_package(glm CONFIG REQUIRED)
 
 add_executable(blob main.cpp glad/src/glad.c)
 target_include_directories(blob PRIVATE glad/include ${CMAKE_SOURCE_DIR})
-target_link_libraries(blob PRIVATE glfw glm::glm)
+target_link_libraries(blob PRIVATE glfw glm::glm dwmapi)  # dwmapi：跟桌面合成器对齐帧节拍
 if(MSVC)
   target_compile_options(blob PRIVATE /utf-8)
   target_compile_definitions(blob PRIVATE NOMINMAX)  # 防止 windows.h 的 min/max 宏破坏 std::min/std::max
