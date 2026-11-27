@@ -1,15 +1,22 @@
 // 桌面软体球：GLFW + GLAD + GLM + stb_image + miniaudio，单文件
 // 物理：二维有限元（三角形单元 + Neo-Hookean 材料），压扁、鼓起、拉长、滚动都是算出来的
 //
+// 开着的时候再运行一次 = 多一个球。所有球在同一个进程里一起算，会互相碰撞。
+// Esc 关掉当前这个球（最后点过或最后生出来的），全关掉程序结束。
+//
 // 结构（从上到下）：
 //   cfg            所有可调参数
-//   SoftBody       物理
+//   SoftBody       物理（含球和球的接触）
 //   Expression     表情状态机
 //   buildBallMesh  物理状态 → 网格
 //   Renderer       OpenGL 绘制和贴图
-//   OverlayWindow  GLFW 透明窗口与输入
+//   Desktop        GLFW 生命周期、光标、帧节拍
+//   OverlayWindow  透明窗口与输入
 //   VoiceSlider    形变 → 音调（变声滑块）
-//   LaughPlayer    笑声
+//   AudioEngine    共用的声音输出和限幅
+//   LaughPlayer    一个球的笑声
+//   LaughDirector  谁在什么时候笑
+//   Ball           一个球身上的全部东西
 //   App            组装以上模块、主循环
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -20,12 +27,14 @@
 #include "miniaudio.h"
 #include <dwmapi.h>  // DwmFlush（windows.h 已由 miniaudio 引入）
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -80,6 +89,13 @@ constexpr float GRAB_LOCAL      = 0.7f;    // 拉力有多少集中在抓点附�
 constexpr float GRAB_SOFTEN     = 0.35f;   // 抓住时刚度打几折，才拉得长
 constexpr float STIFF_RECOVER   = 0.01f;   // 松手后每步恢复多少刚度：越大回弹越猛
 
+// 多个球（每多一个球，物理就多占一份 PHYSICS_BUDGET）
+constexpr int   MAX_BALLS       = 6;
+constexpr float BALL_E          = 0.4f;    // 球撞球的弹性
+constexpr float BALL_BOUNCE_MIN = 120.0f;  // 靠近速度低于它就不反弹：叠在一起时才不会抖
+constexpr float BALL_MAX_PUSH   = 1.0f;    // 每个细分步最多把重叠顶开几像素，免得一下子炸开
+constexpr float BALL_CORE       = 0.6f;    // 两球圆心近于半径的这么多倍：算陷进去了，整个推开
+
 // 表情
 constexpr float FAST_SPEED = 1500.0f; // 超过这个速度算“飞得快”
 constexpr float LAUGH_HOLD = 0.3f;    // 慢下来后狂笑再保持几秒
@@ -90,6 +106,13 @@ constexpr float LAUGH_IMPACT      = 2800.0f; // 撞击速度超过它才笑（�
 constexpr float LAUGH_REHIT_GAP   = 0.3f;    // 隔这么久再撞才算“又撞了一次”（一次碰撞会跨好几帧）
 constexpr float LAUGH_PITCH_MIN   = 0.9f;    // 每段笑声的基础音调在 [MIN, MIN + RANGE] 里随机
 constexpr float LAUGH_PITCH_RANGE = 0.25f;
+
+// 球多了以后的声音规矩
+constexpr int   MAX_VOICES    = 2;      // 最多几个球同时出声（手里抓着的球优先）
+constexpr float LAUGH_STAGGER = 0.25f;  // 两个球开口至少错开几秒
+constexpr float LAUGH_WAIT    = 0.6f;   // 没轮到的球最多等几秒，过了就算了
+constexpr int   LAUGH_FADE_MS = 120;    // 让位、关掉球时用这么多毫秒淡出，免得“啪”一声
+constexpr float PEAK_LIMIT    = 0.95f;  // 混音峰值上限（1 = 满幅）
 
 // 变声滑块：球的形变实时控制音调（语速跟着一起变）。单位是半音，12 个半音 = 音调翻倍
 constexpr float SQUEEZE_UP_SEMITONES   = 15.0f;  // 压到底升几个半音（2.4 倍，小孩音）
@@ -131,6 +154,7 @@ public:
         force_.resize(nodes_.size());
         grabWeight_.resize(nodes_.size());
         kicked_.resize(nodes_.size());
+        touching_.resize(nodes_.size());
     }
 
     // 在这台电脑上试跑几毫秒，返回物理占用不超过预算的最密网格
@@ -183,7 +207,7 @@ public:
     struct Shape {
         float area;   // 面积是静止时的几倍（<1 被压缩）
         float reach;  // 外圈离质心最远处是半径的几倍（>1 被拉长）
-        float touch;  // 外圈节点贴着墙的比例
+        float touch;  // 外圈节点贴着墙或别的球的比例
     };
 
     Shape shape(const Bounds& b) const {
@@ -198,32 +222,47 @@ public:
         for (size_t i = nodes_.size() - rim_; i < nodes_.size(); i++) {
             const vec2 p = nodes_[i].x;
             reach = std::max(reach, glm::length(p - c));
-            touching += p.x <= b.left + 0.5f || p.x >= b.right - 0.5f || p.y <= b.top + 0.5f || p.y >= b.bottom - 0.5f;
+            touching += touching_[i]
+                     || p.x <= b.left + 0.5f || p.x >= b.right - 0.5f || p.y <= b.top + 0.5f || p.y >= b.bottom - 0.5f;
         }
         return { now / mass_, reach / cfg::R, float(touching) / rim_ };  // 密度为 1，静止面积 = 总质量
     }
 
-    // 推进一个固定步长 cfg::H。mouse（目标位置）和 mouseVel 只在抓住时有用。
-    // 返回这一步里最大的撞击速度（没撞到就是 0）。
+    // 一起推进时，每个球要的输入和它这一步得到的撞击速度
+    struct Pushed {
+        SoftBody* body;
+        vec2  mouse, mouseVel;  // 鼠标的目标位置和速度，只在这个球被抓住时有用
+        float impact;           // 输出：这一步里最大的撞击速度（撞墙或撞球，没撞到是 0）
+    };
+
+    // 让这几个球一起前进一个固定步长 cfg::H（网格密度要相同）。
+    // 球和球、球和墙的接触都在每个细分步里解，所以两边永远对得上
+    static void stepTogether(Pushed* balls, int count, const Bounds& bounds) {
+        if (count <= 0) return;
+        for (int i = 0; i < count; i++) { balls[i].impact = 0; balls[i].body->beginStep(); }
+        const int substeps = balls[0].body->substeps_;
+        for (int s = 0; s < substeps; s++) {  // 显式积分要用小步长才稳定
+            for (int i = 0; i < count; i++) {
+                balls[i].body->integrate(balls[i].mouse, balls[i].mouseVel, cfg::H / substeps);
+                balls[i].body->limitStretch();
+            }
+            for (int i = 0; i < count; i++)
+                for (int j = i + 1; j < count; j++) {
+                    const float hit = contact(*balls[i].body, *balls[j].body);
+                    balls[i].impact = std::max(balls[i].impact, hit);
+                    balls[j].impact = std::max(balls[j].impact, hit);
+                }
+            for (int i = 0; i < count; i++)  // 墙放最后：谁挤都不能挤出屏幕
+                balls[i].impact = std::max(balls[i].impact, balls[i].body->collide(bounds));
+        }
+        for (int i = 0; i < count; i++) balls[i].body->endStep(bounds);
+    }
+
+    // 只有一个球时的简便写法
     float step(vec2 mouse, vec2 mouseVel, const Bounds& bounds) {
-        // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
-        if (grabbed_) stiff_ = cfg::GRAB_SOFTEN;
-        else          stiff_ += (1 - stiff_) * cfg::STIFF_RECOVER;
-
-        float impact = 0;
-        for (int s = 0; s < substeps_; s++) {  // 显式积分要用小步长才稳定
-            integrate(mouse, mouseVel, cfg::H / substeps_);
-            limitStretch();
-            impact = std::max(impact, collide(bounds));
-        }
-        dampDeformation();
-
-        if (++stepsSinceCheck_ >= 24) {  // 每 0.05 秒查一次，连续 4 次都缠着才动手
-            stepsSinceCheck_ = 0;
-            woundCount_ = wound() ? woundCount_ + 1 : 0;
-            if (woundCount_ >= 4) { restoreShape(bounds); woundCount_ = 0; }
-        }
-        return impact;
+        Pushed one{ this, mouse, mouseVel, 0 };
+        stepTogether(&one, 1, bounds);
+        return one.impact;
     }
 
     vec2 centroid() const {  // 质心
@@ -360,6 +399,114 @@ private:
         }
     }
 
+    void beginStep() {
+        // 抓住立刻变软；松手慢慢变硬，免得被压扁的球一下子弹飞
+        if (grabbed_) stiff_ = cfg::GRAB_SOFTEN;
+        else          stiff_ += (1 - stiff_) * cfg::STIFF_RECOVER;
+        std::fill(touching_.begin(), touching_.end(), char(0));
+    }
+
+    void endStep(const Bounds& bounds) {
+        dampDeformation();
+        if (++stepsSinceCheck_ >= 24) {  // 每 0.05 秒查一次，连续 4 次都缠着才动手
+            stepsSinceCheck_ = 0;
+            woundCount_ = wound() ? woundCount_ + 1 : 0;
+            if (woundCount_ >= 4) { restoreShape(bounds); woundCount_ = 0; }
+        }
+    }
+
+    // 外圈节点排在 nodes_ 末尾，按顺序连起来就是球的轮廓
+    size_t rimStart() const { return nodes_.size() - rim_; }
+
+    struct Box {
+        vec2 lo, hi;
+        bool has(vec2 p) const { return p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y; }
+        bool overlaps(const Box& o) const { return lo.x <= o.hi.x && o.lo.x <= hi.x && lo.y <= o.hi.y && o.lo.y <= hi.y; }
+    };
+
+    Box rimBox() const {
+        Box box{ nodes_[rimStart()].x, nodes_[rimStart()].x };
+        for (size_t i = rimStart(); i < nodes_.size(); i++) {
+            box.lo = glm::min(box.lo, nodes_[i].x);
+            box.hi = glm::max(box.hi, nodes_[i].x);
+        }
+        return box;
+    }
+
+    vec2 rimCentre() const {
+        vec2 c(0);
+        for (size_t i = rimStart(); i < nodes_.size(); i++) c += nodes_[i].x;
+        return c / float(rim_);
+    }
+
+    // 两个球的接触。返回撞击速度
+    static float contact(SoftBody& a, SoftBody& b) {
+        const Box boxB = b.rimBox();
+        if (!a.rimBox().overlaps(boxB)) return 0;  // 离得远，不用细看
+        // 圆心都快叠上了（正常撞不到这么深）：整个推开。这时再逐点处理只会越缠越紧
+        const vec2 gap = a.rimCentre() - b.rimCentre();
+        const float dist = glm::length(gap);
+        if (dist < cfg::R * cfg::BALL_CORE) {
+            const vec2 push = (dist > 1e-3f ? gap / dist : vec2(0, -1)) * (cfg::BALL_MAX_PUSH * 0.5f);
+            for (auto& n : a.nodes_) n.x += push;
+            for (auto& n : b.nodes_) n.x -= push;
+            return 0;
+        }
+        const float hit = pushOut(a, b, boxB);
+        return std::max(hit, pushOut(b, a, a.rimBox()));
+    }
+
+    // p 的外圈节点钻进了 q 的轮廓：沿最近的边顶出来，反作用分给那条边的两个端点（动量守恒）。
+    // 只往 q 朝着 p 的那半边顶：陷得很深时“最近的边”可能在对面，顶过去两个球就缠在一起了
+    static float pushOut(SoftBody& p, SoftBody& q, const Box& qBox) {
+        const float grip = 1 - powf(cfg::FRICTION, 1.0f / p.substeps_);  // 接触面上的摩擦
+        const vec2 qCentre = q.rimCentre(), towardP = p.rimCentre() - qCentre;
+        float impact = 0;
+        for (size_t i = p.rimStart(); i < p.nodes_.size(); i++) {
+            Node& n = p.nodes_[i];
+            if (!qBox.has(n.x)) continue;
+            // 一圈边走下来，同时判断节点在不在里面、哪条边最近
+            bool inside = false;
+            float best = FLT_MAX, along = 0;
+            size_t e0 = 0, e1 = 0;
+            vec2 toEdge(0);
+            for (size_t j = q.rimStart(), k = q.nodes_.size() - 1; j < q.nodes_.size(); k = j++) {
+                const vec2 a = q.nodes_[k].x, b = q.nodes_[j].x, ab = b - a;
+                if ((a.y > n.x.y) != (b.y > n.x.y) && n.x.x < a.x + (n.x.y - a.y) / ab.y * ab.x) inside = !inside;
+                if (glm::dot((a + b) * 0.5f - qCentre, towardP) <= 0) continue;  // 对面的边
+                const float len2 = glm::dot(ab, ab);
+                const float t = len2 > 0 ? glm::clamp(glm::dot(n.x - a, ab) / len2, 0.0f, 1.0f) : 0.0f;
+                const vec2 d = a + ab * t - n.x;
+                if (glm::dot(d, d) < best) { best = glm::dot(d, d); along = t; toEdge = d; e0 = k; e1 = j; }
+            }
+            if (!inside || best < 1e-8f || best == FLT_MAX) continue;
+
+            const float depth = std::sqrt(best);
+            const vec2 dir = toEdge / depth;  // 节点往这个方向出去
+            Node& u = q.nodes_[e0];
+            Node& v = q.nodes_[e1];
+            const float wu = 1 - along, wv = along;
+            // 想让节点相对那条边改变 1，需要的冲量
+            const float heft = 1 / (1 / n.mass + wu * wu / u.mass + wv * wv / v.mass);
+            auto apply = [&](vec2 Node::* field, vec2 impulse) {
+                n.*field += impulse / n.mass;
+                u.*field -= impulse * (wu / u.mass);
+                v.*field -= impulse * (wv / v.mass);
+            };
+            apply(&Node::x, dir * (std::min(depth, cfg::BALL_MAX_PUSH) * heft));
+            const vec2 relative = n.v - (u.v * wu + v.v * wv);
+            const float closing = -glm::dot(relative, dir);
+            if (closing > 0) {  // 还在往里钻
+                impact = std::max(impact, closing);
+                const float bounce = closing > cfg::BALL_BOUNCE_MIN ? cfg::BALL_E : 0.0f;
+                const vec2 sliding = relative + dir * closing;
+                apply(&Node::v, (dir * (closing * (1 + bounce)) - sliding * grip) * heft);
+            }
+            p.touching_[i] = q.touching_[e0] = q.touching_[e1] = 1;
+        }
+        return impact;
+    }
+
     // 内力 + 外力，显式积分
     void integrate(vec2 mouse, vec2 mouseVel, float dt) {
         std::fill(force_.begin(), force_.end(), vec2(0));
@@ -477,7 +624,8 @@ private:
     std::vector<vec2>     force_;
     std::vector<float>    grabWeight_;
     std::vector<char>     kicked_;  // 这次落地里哪些节点已经被跳床踢过
-    int   rim_, substeps_;       // 网格密度和每步细分次数（构造时定下）
+    std::vector<char>     touching_;  // 这一步里哪些节点碰着别的球
+    int   rim_, substeps_;      // 网格密度和每步细分次数（构造时定下）
     int   grabElement_ = 0;      // 抓住的单元
     float grabS_ = 0, grabU_ = 0;  // 点中位置在该单元内的坐标
     float mass_ = 0;
@@ -540,7 +688,7 @@ std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin) {
 }
 
 // ============================================================
-// 渲染：着色器、顶点缓冲和四张表情贴图
+// 渲染：着色器、顶点缓冲和三张表情贴图。每个窗口有自己的一份
 // ============================================================
 class Renderer {
 public:
@@ -647,33 +795,22 @@ void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
 };
 
 // ============================================================
-// 透明、无边框、置顶的小窗口。GLFW 和 OpenGL 上下文的生命周期都在这里
+// 所有窗口共用的东西：GLFW 的生命周期、光标、屏幕范围、帧节拍
 // ============================================================
 enum class CursorShape { Arrow, Hand, Move };  // 都用系统自带光标，跟随用户的光标主题
 
-class OverlayWindow {
+class Desktop {
 public:
-    OverlayWindow(int size, const char* title) {
+    Desktop() {
         glfwInit();
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
-        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-        glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-        win_ = glfwCreateWindow(size, size, title, nullptr, nullptr);
-        glfwMakeContextCurrent(win_);
-        glfwSwapInterval(0);  // 节拍交给桌面合成器（见 endFrame）：这种透明窗口上垂直同步可能不生效
-        gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
         hand_ = glfwCreateStandardCursor(GLFW_POINTING_HAND_CURSOR);
         move_ = glfwCreateStandardCursor(GLFW_RESIZE_ALL_CURSOR);
     }
 
-    ~OverlayWindow() { glfwTerminate(); }  // 光标也在这里一起释放
+    ~Desktop() { glfwTerminate(); }  // 光标也在这里一起释放
 
-    OverlayWindow(const OverlayWindow&) = delete;
-    OverlayWindow& operator=(const OverlayWindow&) = delete;
+    Desktop(const Desktop&) = delete;
+    Desktop& operator=(const Desktop&) = delete;
 
     // 主屏工作区 = 屏幕去掉任务栏；它的底边比屏幕底边高，说明任务栏在底部且没隐藏
     Bounds screenBounds() const {
@@ -686,6 +823,52 @@ public:
                  (wy + wh) < (my + vm->height) };
     }
 
+    double time() const { return glfwGetTime(); }
+
+    GLFWcursor* cursor(CursorShape shape) const {
+        return shape == CursorShape::Hand ? hand_ : shape == CursorShape::Move ? move_ : nullptr;
+    }
+
+    // 所有窗口都画完以后调一次：等桌面合成器刷新，再处理事件
+    void nextFrame() {
+        // 每个屏幕刷新周期只画一帧，不空转，也不攒帧
+        if (FAILED(DwmFlush())) std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        glfwPollEvents();
+    }
+
+private:
+    GLFWcursor* hand_ = nullptr;
+    GLFWcursor* move_ = nullptr;
+};
+
+// ============================================================
+// 透明、无边框、置顶的小窗口，连同它的 OpenGL 上下文
+// ============================================================
+class OverlayWindow {
+public:
+    // 造出来先不显示，画好第一帧才露面。造完时它的上下文是当前上下文
+    OverlayWindow(const Desktop& desktop, int size, const char* title) : desktop_(desktop) {
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        win_ = glfwCreateWindow(size, size, title, nullptr, nullptr);
+        glfwMakeContextCurrent(win_);
+        glfwSwapInterval(0);  // 节拍交给桌面合成器（见 Desktop::nextFrame）：这种透明窗口上垂直同步可能不生效
+        gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+    }
+
+    ~OverlayWindow() { glfwDestroyWindow(win_); }
+
+    OverlayWindow(const OverlayWindow&) = delete;
+    OverlayWindow& operator=(const OverlayWindow&) = delete;
+
+    void makeCurrent() { glfwMakeContextCurrent(win_); }
+
     // 鼠标的屏幕坐标 = 窗口位置 + 窗口内坐标
     vec2 cursorPos() const {
         double cx, cy; int px, py;
@@ -694,14 +877,24 @@ public:
         return vec2(px + cx, py + cy);
     }
 
-    double time() const        { return glfwGetTime(); }
-    bool   shouldClose() const { return glfwWindowShouldClose(win_) != 0; }
-    void   moveTo(int x, int y) { glfwSetWindowPos(win_, x, y); }
+    // Alt+F4，或这个窗口在前台时按了 Esc
+    bool wantsClose() const {
+        return glfwWindowShouldClose(win_) || glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS;
+    }
+
+    void moveTo(int x, int y) { glfwSetWindowPos(win_, x, y); }
 
     void setCursor(CursorShape shape) {
         if (shape == shape_) return;
         shape_ = shape;
-        glfwSetCursor(win_, shape == CursorShape::Hand ? hand_ : shape == CursorShape::Move ? move_ : nullptr);
+        glfwSetCursor(win_, desktop_.cursor(shape));
+    }
+
+    // 打开后整个窗口不接鼠标，点击落到后面的东西上
+    void setClickThrough(bool through) {
+        if (through == through_) return;
+        through_ = through;
+        glfwSetWindowAttrib(win_, GLFW_MOUSE_PASSTHROUGH, through ? GLFW_TRUE : GLFW_FALSE);
     }
 
     void onLeftButton(std::function<void(bool pressed)> handler) {
@@ -714,20 +907,18 @@ public:
         });
     }
 
-    // 交换缓冲区、处理事件、Esc 退出
-    void endFrame() {
+    // 把画好的一帧交出去
+    void present() {
         glfwSwapBuffers(win_);
-        // 等桌面合成器刷新一次：每个屏幕刷新周期只画一帧，不空转，也不攒帧
-        if (FAILED(DwmFlush())) std::this_thread::sleep_for(std::chrono::milliseconds(8));
-        glfwPollEvents();
-        if (glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS) glfwSetWindowShouldClose(win_, 1);
+        if (!shown_) { glfwShowWindow(win_); shown_ = true; }
     }
 
 private:
+    const Desktop& desktop_;
     GLFWwindow* win_ = nullptr;
-    GLFWcursor* hand_ = nullptr;
-    GLFWcursor* move_ = nullptr;
     CursorShape shape_ = CursorShape::Arrow;
+    bool shown_ = false;
+    bool through_ = false;
     std::function<void(bool)> leftButton_;
 };
 
@@ -740,7 +931,7 @@ class VoiceSlider {
 public:
     // 每帧调用一次，返回音调倍率（1 = 原声）
     float update(const SoftBody::Shape& s, float frameDt) {
-        // 同一个椭圆可能是压出来的也可能是拉出来的，靠贴没贴墙区分
+        // 同一个椭圆可能是压出来的也可能是拉出来的，靠有没有贴着墙或别的球区分
         const float onWall = std::min(s.touch / cfg::TOUCH_FULL, 1.0f);
         squeeze_ = onWall * ramp(1 - s.area, cfg::SQUEEZE_DEAD, cfg::SQUEEZE_FULL);
         stretch_ = (1 - onWall) * ramp(s.reach - 1, cfg::STRETCH_DEAD, cfg::STRETCH_FULL);
@@ -766,42 +957,87 @@ private:
 };
 
 // ============================================================
-// 撞击时的笑声：撞一次随机笑一段；还在笑的时候又撞上，就换成完整版笑个够。
+// 声音输出：不管开几个球，声卡只打开一次。几路笑声叠起来超过上限时整体压一下，不爆音
+// ============================================================
+class AudioEngine {
+public:
+    AudioEngine() {
+        ma_engine_config config = ma_engine_config_init();
+        config.onProcess = limit;
+        config.pProcessUserData = this;
+        ready_ = ma_engine_init(&config, &engine_) == MA_SUCCESS;
+    }
+
+    ~AudioEngine() { if (ready_) ma_engine_uninit(&engine_); }
+
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
+
+    ma_engine* get() { return ready_ ? &engine_ : nullptr; }  // 没有声卡时是空
+
+private:
+    // 混音完成后在声音线程里调用：超过上限立刻压低，之后慢慢放回来
+    static void limit(void* user, float* frames, ma_uint64 count) {
+        auto* self = static_cast<AudioEngine*>(user);
+        const ma_uint32 channels = ma_engine_get_channels(&self->engine_);
+        for (ma_uint64 i = 0; i < count; i++, frames += channels) {
+            float peak = 0;
+            for (ma_uint32 c = 0; c < channels; c++) peak = std::max(peak, std::fabs(frames[c]));
+            self->gain_ += (1 - self->gain_) * 0.0002f;
+            if (peak * self->gain_ > cfg::PEAK_LIMIT) self->gain_ = cfg::PEAK_LIMIT / peak;
+            for (ma_uint32 c = 0; c < channels; c++) frames[c] *= self->gain_;
+        }
+    }
+
+    ma_engine engine_;
+    float gain_ = 1;  // 只有声音线程碰它
+    bool  ready_ = false;
+};
+
+// ============================================================
+// 一个球的笑声。什么时候笑、笑哪一段由 LaughDirector 决定。
 // 没有声卡时静默，打不开的音频文件跳过
 // ============================================================
 class LaughPlayer {
 public:
-    LaughPlayer() {
-        engineReady_ = ma_engine_init(nullptr, &engine_) == MA_SUCCESS;
-        if (!engineReady_) return;
+    static constexpr int SHORT_CLIPS = 3;                // 前几个是短段
+    static constexpr int FULL = SHORT_CLIPS;             // 最后一个是完整版
+    static constexpr int CLIPS = SHORT_CLIPS + 1;
+
+    explicit LaughPlayer(ma_engine* engine) {
+        if (!engine) return;
         const char* files[CLIPS] = { "laugh_a.wav", "laugh_b.wav", "laugh_c.wav", "laugh_full.wav" };
-        for (int i = 0; i < CLIPS; i++)
-            loaded_[i] = ma_sound_init_from_file(&engine_, files[i], 0, nullptr, nullptr, &sounds_[i]) == MA_SUCCESS;
+        for (int i = 0; i < CLIPS; i++)  // 同一个文件的数据由引擎缓存，各个球共用
+            loaded_[i] = ma_sound_init_from_file(engine, files[i], 0, nullptr, nullptr, &sounds_[i]) == MA_SUCCESS;
     }
 
     ~LaughPlayer() {
-        if (!engineReady_) return;
         for (int i = 0; i < CLIPS; i++)
             if (loaded_[i]) ma_sound_uninit(&sounds_[i]);
-        ma_engine_uninit(&engine_);
     }
 
     LaughPlayer(const LaughPlayer&) = delete;
     LaughPlayer& operator=(const LaughPlayer&) = delete;
 
-    // 每帧调用一次：impact 是本帧最大撞击速度
-    void update(float impact, float frameDt) {
-        sinceHit_ += frameDt;
-        if (impact <= cfg::LAUGH_IMPACT) return;
-        const bool newHit = sinceHit_ > cfg::LAUGH_REHIT_GAP;
-        sinceHit_ = 0;
-        if (!isPlaying()) playShort();
-        else if (newHit)  playFull();
+    // 从头播第 i 段（自己别的段停掉），基础音调每次随机
+    void play(int i) {
+        if (!loaded_[i]) return;
+        for (int k = 0; k < CLIPS; k++)
+            if (k != i && loaded_[k]) ma_sound_stop(&sounds_[k]);
+        base_[i] = cfg::LAUGH_PITCH_MIN + cfg::LAUGH_PITCH_RANGE * (rand() / float(RAND_MAX));
+        ma_sound_reset_stop_time_and_fade(&sounds_[i]);  // 上次可能是淡出停的
+        ma_sound_set_pitch(&sounds_[i], base_[i] * scale_);
+        ma_sound_seek_to_pcm_frame(&sounds_[i], 0);
+        ma_sound_start(&sounds_[i]);
+        fading_ = false;
+        if (i < SHORT_CLIPS) lastShort_ = i;
     }
 
-    // 没在笑就起一段（捏球时用）
-    void playIfSilent() {
-        if (!isPlaying()) playShort();
+    void fadeOut() {
+        for (int i = 0; i < CLIPS; i++)
+            if (loaded_[i] && ma_sound_is_playing(&sounds_[i]))
+                ma_sound_stop_with_fade_in_milliseconds(&sounds_[i], cfg::LAUGH_FADE_MS);
+        fading_ = true;
     }
 
     // 实时变声：正在播的声音立刻跟着变
@@ -811,70 +1047,167 @@ public:
             if (loaded_[i]) ma_sound_set_pitch(&sounds_[i], base_[i] * scale_);
     }
 
-    bool isPlaying() const {
+    bool isPlaying() const {  // 包括正在淡出的
         for (int i = 0; i < CLIPS; i++)
             if (loaded_[i] && ma_sound_is_playing(&sounds_[i])) return true;
         return false;
     }
 
+    bool singing() const { return !fading_ && isPlaying(); }  // 占着一个出声名额
+    bool singing(int i) const { return !fading_ && loaded_[i] && ma_sound_is_playing(&sounds_[i]); }
+    bool has(int i) const { return loaded_[i]; }
+    int  lastShort() const { return lastShort_; }
+
+    // 下面三个是调度用的记录
+    float    sinceHit = cfg::LAUGH_REHIT_GAP;  // 距上次重撞多久
+    float    waiting = 0;                      // 想笑但还没轮到，还愿意等几秒
+    unsigned turn = 0;                         // 第几个开口的，越小越早
+
 private:
-    static constexpr int SHORT_CLIPS = 3;                // 前几个是短段
-    static constexpr int FULL = SHORT_CLIPS;             // 最后一个是完整版
-    static constexpr int CLIPS = SHORT_CLIPS + 1;
-
-    // 随机挑一段短的，尽量不和上一段重复
-    void playShort() {
-        int choices[SHORT_CLIPS], count = 0;
-        for (int i = 0; i < SHORT_CLIPS; i++)
-            if (loaded_[i] && i != last_) choices[count++] = i;
-        if (count) start(last_ = choices[rand() % count]);
-        else if (last_ >= 0) start(last_);               // 只有这一段能用
-    }
-
-    // 打断正在播的短段，换成完整版；完整版已经在播就不重来
-    void playFull() {
-        if (!loaded_[FULL] || ma_sound_is_playing(&sounds_[FULL])) return;
-        for (int i = 0; i < SHORT_CLIPS; i++)
-            if (loaded_[i]) ma_sound_stop(&sounds_[i]);
-        start(FULL);
-    }
-
-    // 随机基础音调，从头播放
-    void start(int i) {
-        base_[i] = cfg::LAUGH_PITCH_MIN + cfg::LAUGH_PITCH_RANGE * (rand() / float(RAND_MAX));
-        ma_sound_set_pitch(&sounds_[i], base_[i] * scale_);
-        ma_sound_seek_to_pcm_frame(&sounds_[i], 0);
-        ma_sound_start(&sounds_[i]);
-    }
-
-    ma_engine engine_;
-    ma_sound  sounds_[CLIPS];
-    bool      loaded_[CLIPS] = {};
-    float     base_[CLIPS] = { 1, 1, 1, 1 };             // 每段这次播放的基础音调
-    float     scale_ = 1;                                // 变声滑块给的倍率
-    bool      engineReady_ = false;
-    int       last_ = -1;                                // 上一次播的短段
-    float     sinceHit_ = cfg::LAUGH_REHIT_GAP;          // 距上次重撞多久
+    ma_sound sounds_[CLIPS];
+    bool     loaded_[CLIPS] = {};
+    float    base_[CLIPS] = { 1, 1, 1, 1 };    // 每段这次播放的基础音调
+    float    scale_ = 1;                       // 变声滑块给的倍率
+    int      lastShort_ = -1;                  // 上一次播的短段
+    bool     fading_ = false;
 };
 
 // ============================================================
-// 应用：组装各模块、跑主循环
+// 笑声调度：撞一下随机笑一段；还在笑的时候又撞上，就换成完整版笑个够。
+// 球多了以后的规矩（免得吵成一团）：
+//   同时最多 MAX_VOICES 个球出声；手里抓着的球优先，会让最早开口的球收声
+//   两个球不同时开口，错开一点；尽量不放同一段，完整版同一时间只放一份
+// ============================================================
+class LaughDirector {
+public:
+    struct Singer {
+        LaughPlayer* voice;
+        float impact;    // 这个球本帧最大撞击速度
+        bool  kneading;  // 抓着用力捏够久了
+        bool  grabbed;
+    };
+
+    // 每帧调用一次，singers 是现在所有的球
+    void conduct(const std::vector<Singer>& singers, float frameDt) {
+        sinceStart_ += frameDt;
+        for (const Singer& s : singers) {
+            LaughPlayer& v = *s.voice;
+            v.sinceHit += frameDt;
+            v.waiting = std::max(0.0f, v.waiting - frameDt);
+            const bool hit = s.impact > cfg::LAUGH_IMPACT;
+            const bool newHit = hit && v.sinceHit > cfg::LAUGH_REHIT_GAP;
+            if (hit) v.sinceHit = 0;
+            if (v.singing()) {
+                v.waiting = 0;
+                if (newHit && !playing(singers, LaughPlayer::FULL)) v.play(LaughPlayer::FULL);
+            } else if (hit || s.kneading) {
+                v.waiting = cfg::LAUGH_WAIT;
+            }
+        }
+        for (bool grabbedFirst : { true, false })
+            for (const Singer& s : singers)
+                if (s.grabbed == grabbedFirst && s.voice->waiting > 0) tryStart(singers, s);
+    }
+
+private:
+    static bool playing(const std::vector<Singer>& singers, int clip) {
+        for (const Singer& s : singers)
+            if (s.voice->singing(clip)) return true;
+        return false;
+    }
+
+    void tryStart(const std::vector<Singer>& singers, const Singer& s) {
+        LaughPlayer& v = *s.voice;
+        // 别的球刚开口：等一小会儿（抓着的球不用等）
+        if (!s.grabbed && lastStarter_ != &v && sinceStart_ < cfg::LAUGH_STAGGER) return;
+        int count = 0;
+        LaughPlayer* oldest = nullptr;  // 能让位的里面开口最早的
+        for (const Singer& other : singers) {
+            if (!other.voice->singing()) continue;
+            count++;
+            if (!other.grabbed && (!oldest || other.voice->turn < oldest->turn)) oldest = other.voice;
+        }
+        if (count >= cfg::MAX_VOICES) {
+            if (!s.grabbed || !oldest) return;
+            oldest->fadeOut();
+        }
+        const int clip = pickClip(singers, v);
+        if (clip < 0) return;
+        v.play(clip);
+        v.turn = ++turns_;
+        v.waiting = 0;
+        lastStarter_ = &v;
+        sinceStart_ = 0;
+    }
+
+    // 随机挑一段短的：优先挑别的球没在放的，其次不和自己上一段重复。一段都没有返回 -1
+    static int pickClip(const std::vector<Singer>& singers, const LaughPlayer& v) {
+        int choices[LaughPlayer::SHORT_CLIPS], count = 0, bestScore = -1;
+        for (int i = 0; i < LaughPlayer::SHORT_CLIPS; i++) {
+            if (!v.has(i)) continue;
+            const int score = (playing(singers, i) ? 0 : 2) + (i != v.lastShort() ? 1 : 0);
+            if (score > bestScore) { bestScore = score; count = 0; }
+            if (score == bestScore) choices[count++] = i;
+        }
+        return count ? choices[rand() % count] : -1;
+    }
+
+    const LaughPlayer* lastStarter_ = nullptr;  // 只用来比较，不解引用
+    float    sinceStart_ = cfg::LAUGH_STAGGER;
+    unsigned turns_ = 0;
+};
+
+// ============================================================
+// 一个球身上的全部东西：窗口、身体、贴图、嗓子、表情
+// ============================================================
+struct Ball {
+    Ball(const Desktop& desktop, ma_engine* audio, vec2 position, int detail)
+        : window(desktop, (int)cfg::WIN, "blob"),
+          body(position, detail),
+          renderer(body.nodes().size(), body.triangles()),
+          laugh(std::make_unique<LaughPlayer>(audio)) {}
+
+    ~Ball() { window.makeCurrent(); }  // 贴图和缓冲要在自己的上下文里删
+
+    // 窗口跟着球走，然后画出来
+    void draw(Mood mood) {
+        const vec2 corner = body.centroid() - vec2(cfg::WIN * 0.5f);
+        const int x = (int)corner.x, y = (int)corner.y;
+        window.makeCurrent();
+        window.moveTo(x, y);
+        renderer.draw(buildBallMesh(body, vec2(x, y)), mood);
+        window.present();
+    }
+
+    // 按声明顺序构造、反序析构：window 必须排在 renderer 之前
+    OverlayWindow window;
+    SoftBody      body;
+    Renderer      renderer;
+    std::unique_ptr<LaughPlayer> laugh;  // 球关掉后它还要活一小会儿，把声音淡出完
+    VoiceSlider   voice;
+    Expression    expression;
+    float kneadingTime = 0;  // 抓着用力捏/拉了多久
+    float impact = 0;        // 本帧最大撞击速度
+};
+
+// ============================================================
+// 应用：管理所有的球、跑主循环
 // ============================================================
 class App {
 public:
-    App()
-        : window_((int)cfg::WIN, "blob"),
-          bounds_(window_.screenBounds()),
-          body_(startPosition(bounds_), SoftBody::detailForThisMachine()),
-          renderer_(body_.nodes().size(), body_.triangles()) {
-        window_.onLeftButton([this](bool pressed) { handleLeftButton(pressed); });
+    // newBall：再次运行程序时发来的“多生一个球”信号（可以是空）
+    explicit App(HANDLE newBall = nullptr)
+        : newBall_(newBall),
+          bounds_(desktop_.screenBounds()),
+          detail_(SoftBody::detailForThisMachine()) {
+        spawn();
     }
 
-    // 直到窗口关闭
+    // 直到所有球都关掉
     void run() {
-        double last = window_.time();
-        while (!window_.shouldClose()) {
-            double now = window_.time();
+        double last = desktop_.time();
+        while (!balls_.empty()) {
+            double now = desktop_.time();
             float frameDt = std::min(float(now - last), cfg::MAX_FRAME_DT);
             last = now;
             tick(frameDt);
@@ -882,55 +1215,111 @@ public:
     }
 
 private:
-    // 初始位置：屏幕中上方
-    static vec2 startPosition(const Bounds& b) {
-        return vec2(b.left + (b.right - b.left) * 0.5f, b.top + (b.bottom - b.top) * 0.3f);
-    }
-
     // 一帧
     void tick(float frameDt) {
-        float impact = simulate(frameDt);
-        updateVoice(impact, frameDt);
-        Mood mood = expression_.update(body_.grabbed(), laugh_.isPlaying(),
-                                       glm::length(body_.meanVelocity()), frameDt);
-        render(mood);
-        updateCursor();
-        window_.endFrame();  // 鼠标回调在这里触发
+        simulate(frameDt);
+        updateVoices(frameDt);
+        for (auto& b : balls_)
+            b->draw(b->expression.update(b->body.grabbed(), b->laugh->isPlaying(),
+                                         glm::length(b->body.meanVelocity()), frameDt));
+        desktop_.nextFrame();  // 鼠标回调在这里触发
+        removeClosed();
+        acceptNewBalls();
+        updatePointer();
     }
 
-    // 笑声：撞击触发；抓着捏或拉得够久也会触发；音调始终跟着形变走
-    void updateVoice(float impact, float frameDt) {
-        const float pitch = voice_.update(body_.shape(bounds_), frameDt);
-        const bool kneading = body_.grabbed() && voice_.intensity() > cfg::AUTO_LAUGH_LEVEL;
-        kneadingTime_ = kneading ? kneadingTime_ + frameDt : 0;
-
-        laugh_.setPitch(pitch);
-        laugh_.update(impact, frameDt);
-        if (kneadingTime_ >= cfg::AUTO_LAUGH_HOLD) laugh_.playIfSilent();
+    // 添一个球
+    void spawn() {
+        if ((int)balls_.size() >= cfg::MAX_BALLS) return;
+        balls_.push_back(std::make_unique<Ball>(desktop_, audio_.get(), spawnPosition(), detail_));
+        Ball* ball = balls_.back().get();
+        ball->window.onLeftButton([this, ball](bool pressed) { handleLeftButton(*ball, pressed); });
     }
 
-    // 压在球上换成手指，抓住时换成四向移动箭头；球外的透明区域保持普通箭头
-    void updateCursor() {
-        if (body_.grabbed()) window_.setCursor(CursorShape::Move);
-        else window_.setCursor(body_.contains(window_.cursorPos()) ? CursorShape::Hand : CursorShape::Arrow);
+    // 在屏幕上半部分找个空位让新球掉下来（第一个球在正中）；挤满了就挑离别人最远的地方
+    vec2 spawnPosition() const {
+        const float width = bounds_.right - bounds_.left, height = bounds_.bottom - bounds_.top;
+        const float gapWanted = cfg::R * 2.5f;
+        vec2 best(0);
+        float bestGap = -1;
+        for (float y : { bounds_.top + height * 0.3f, bounds_.top + cfg::R * 1.5f })
+            for (int k = 0; k * gapWanted <= width * 0.5f - cfg::R; k++)
+                for (int side : { 1, -1 }) {
+                    const vec2 p(bounds_.left + width * 0.5f + side * k * gapWanted, y);
+                    float gap = FLT_MAX;
+                    for (auto& b : balls_) gap = std::min(gap, glm::length(b->body.centroid() - p));
+                    if (gap >= gapWanted) return p;
+                    if (gap > bestGap) { bestGap = gap; best = p; }
+                }
+        return best;
     }
 
-    // 按固定步长推进物理，返回本帧最大撞击速度
-    float simulate(float frameDt) {
+    void acceptNewBalls() {
+        while (newBall_ && WaitForSingleObject(newBall_, 0) == WAIT_OBJECT_0) spawn();
+    }
+
+    void removeClosed() {
+        for (size_t i = 0; i < balls_.size(); ) {
+            if (!balls_[i]->window.wantsClose()) { i++; continue; }
+            for (auto& b : balls_) b->body.release();  // 关窗时可能正按着鼠标
+            // 先从列表里拿出来再销毁：销毁窗口时系统可能回调进来遍历列表
+            std::unique_ptr<Ball> gone = std::move(balls_[i]);
+            balls_.erase(balls_.begin() + i);
+            gone->laugh->fadeOut();
+            farewells_.push_back(std::move(gone->laugh));
+        }
+    }
+
+    // 鼠标不在球上时让那个窗口穿透，点得到后面的东西；压在球上换手指，抓住换四向箭头
+    void updatePointer() {
+        for (auto& b : balls_) {
+            const bool held = b->body.grabbed();
+            const bool over = held || b->body.contains(b->window.cursorPos());
+            b->window.setClickThrough(!over);
+            b->window.setCursor(held ? CursorShape::Move : over ? CursorShape::Hand : CursorShape::Arrow);
+        }
+    }
+
+    // 笑声：撞击触发；抓着捏或拉得够久也会触发；音调始终跟着各自的形变走
+    void updateVoices(float frameDt) {
+        std::vector<LaughDirector::Singer> singers;
+        for (auto& b : balls_) {
+            const float pitch = b->voice.update(b->body.shape(bounds_), frameDt);
+            const bool kneading = b->body.grabbed() && b->voice.intensity() > cfg::AUTO_LAUGH_LEVEL;
+            b->kneadingTime = kneading ? b->kneadingTime + frameDt : 0;
+            b->laugh->setPitch(pitch);
+            singers.push_back({ b->laugh.get(), b->impact,
+                                b->kneadingTime >= cfg::AUTO_LAUGH_HOLD, b->body.grabbed() });
+        }
+        director_.conduct(singers, frameDt);
+        farewells_.erase(std::remove_if(farewells_.begin(), farewells_.end(),
+                                        [](const std::unique_ptr<LaughPlayer>& v) { return !v->isPlaying(); }),
+                         farewells_.end());
+    }
+
+    // 按固定步长推进所有球，本帧最大撞击速度记在各自身上
+    void simulate(float frameDt) {
+        Ball* held = nullptr;
+        std::vector<SoftBody::Pushed> pushed;
+        for (auto& b : balls_) {
+            b->impact = 0;
+            if (b->body.grabbed()) held = b.get();
+            pushed.push_back({ &b->body, vec2(0), vec2(0), 0 });
+        }
         vec2 mouse(0), vel(0);
-        if (body_.grabbed()) {
-            mouse = window_.cursorPos();  // 鼠标位置每帧采样一次
-            vel = mouseVelocity(window_.time(), mouse);
+        if (held) {
+            mouse = held->window.cursorPos();  // 鼠标位置每帧采样一次
+            vel = mouseVelocity(desktop_.time(), mouse);
         }
 
-        float impact = 0;
         for (pendingTime_ += frameDt; pendingTime_ >= cfg::H; pendingTime_ -= cfg::H) {
             // 这一步结束时离采样时刻还差多久：按鼠标速度往回推，让目标在一帧里平滑移动
             const float behind = pendingTime_ - cfg::H;
             const vec2 target = mouse + vel * (cfg::GRAB_LEAD - behind);
-            impact = std::max(impact, body_.step(target, vel, bounds_));
+            for (auto& p : pushed) { p.mouse = target; p.mouseVel = vel; }
+            SoftBody::stepTogether(pushed.data(), (int)pushed.size(), bounds_);
+            for (size_t i = 0; i < balls_.size(); i++) balls_[i]->impact = std::max(balls_[i]->impact, pushed[i].impact);
         }
-        return impact;
     }
 
     // 鼠标速度按最近约一帧（15 毫秒以上）的位移算：高刷新率屏幕上逐帧相减会忽大忽小
@@ -945,41 +1334,46 @@ private:
         return vel;
     }
 
-    // 窗口跟着球走，然后画出来
-    void render(Mood mood) {
-        vec2 corner = body_.centroid() - vec2(cfg::WIN * 0.5f);
-        int x = (int)corner.x, y = (int)corner.y;
-        window_.moveTo(x, y);
-        renderer_.draw(buildBallMesh(body_, vec2(x, y)), mood);
-    }
-
-    // 只有点在球上才抓得住，点哪抓哪
-    void handleLeftButton(bool pressed) {
+    // 只有点在球上才抓得住，点哪抓哪。clicked 是收到点击的那个窗口的球
+    void handleLeftButton(Ball& clicked, bool pressed) {
         if (pressed) {
-            const vec2 mouse = window_.cursorPos();
-            trail_.assign(1, { window_.time(), mouse });
-            body_.grab(mouse);
+            const vec2 mouse = clicked.window.cursorPos();
+            trail_.assign(1, { desktop_.time(), mouse });
+            if (!clicked.body.grab(mouse))  // 球刚好挪开了：看看点到的是不是别的球
+                for (auto& b : balls_)
+                    if (b->body.grab(mouse)) break;
         } else {
-            body_.release();
+            for (auto& b : balls_) b->body.release();
         }
-        updateCursor();  // 按下、松开时立刻换光标
+        updatePointer();  // 按下、松开时立刻换光标
     }
 
-    // 按声明顺序构造、反序析构：window_ 必须排在 renderer_ 之前
-    OverlayWindow window_;
-    Bounds        bounds_;
-    SoftBody      body_;
-    Renderer      renderer_;
-    LaughPlayer   laugh_;
-    VoiceSlider   voice_;
-    Expression    expression_;
-    float kneadingTime_ = 0;  // 抓着用力捏/拉了多久
+    // 按声明顺序构造、反序析构：desktop_ 和 audio_ 要比所有的球活得久
+    Desktop     desktop_;
+    AudioEngine audio_;
+    HANDLE      newBall_;
+    Bounds      bounds_;
+    int         detail_;  // 网格密度，所有球一样
+    std::vector<std::unique_ptr<Ball>> balls_;
+    std::vector<std::unique_ptr<LaughPlayer>> farewells_;  // 关掉的球留下的、还在淡出的声音
+    LaughDirector director_;
 
     float pendingTime_ = 0;  // 还没模拟掉的时间
     std::deque<std::pair<double, vec2>> trail_;  // 抓住时最近一小段鼠标轨迹（时间、位置）
 };
 
 int main() {
-    App app;
-    app.run();
+    // 只让一个进程真正运行：已经开着的话，通知它多生一个球，自己退出
+    HANDLE newBall = CreateSemaphoreW(nullptr, 0, 64, L"Local\\blob-new-ball");
+    if (newBall && GetLastError() == ERROR_ALREADY_EXISTS) {
+        AllowSetForegroundWindow(ASFW_ANY);  // 让新球的窗口能拿到焦点（Esc 关的就是它）
+        ReleaseSemaphore(newBall, 1, nullptr);
+        CloseHandle(newBall);
+        return 0;
+    }
+    {
+        App app(newBall);
+        app.run();
+    }
+    if (newBall) CloseHandle(newBall);
 }
