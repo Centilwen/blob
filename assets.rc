@@ -1,0 +1,9 @@
+// Files embedded into blob.exe. The resource name is the file name the program asks for (see loadAsset).
+// Keep this file ASCII: rc.exe does not read UTF-8 comments reliably.
+think.png       RCDATA "assets/think.png"
+laugh.png       RCDATA "assets/laugh.png"
+doubt.png       RCDATA "assets/doubt.png"
+laugh_a.wav     RCDATA "assets/laugh_a.wav"
+laugh_b.wav     RCDATA "assets/laugh_b.wav"
+laugh_c.wav     RCDATA "assets/laugh_c.wav"
+laugh_full.wav  RCDATA "assets/laugh_full.wav"

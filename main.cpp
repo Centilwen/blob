@@ -3,10 +3,12 @@
 //
 // 开着的时候再运行一次 = 多一个球。所有球在同一个进程里一起算，会互相碰撞。
 // 能开几个按这台电脑实测的速度决定：球越多网格越粗，装不下了就不再生。
-// Esc 关掉当前这个球（最后点过或最后生出来的），全关掉程序结束。
+// 点一下任意一个球再按 Esc，全部关掉、程序结束；Alt+F4 只关当前这一个。
+// 图片和声音打包在 exe 里（assets.rc），拷一个 exe 就能运行。
 //
 // 结构（从上到下）：
 //   cfg            所有可调参数
+//   loadAsset      读 exe 里打包的素材
 //   SoftBody       物理（含球和球的接触）
 //   Expression     表情状态机
 //   buildBallMesh  物理状态 → 网格
@@ -152,6 +154,21 @@ constexpr float CATCH_DELAY_MIN = 0.5f, CATCH_DELAY_MAX = 1.2f;  // 过几秒才
 constexpr float CATCH_COOLDOWN  = 6.0f;      // 跟着笑过一次后这么久内不再被传染
 
 }  // namespace cfg
+
+// ============================================================
+// 打包在 exe 里的素材（清单在 assets.rc），按文件名取
+// ============================================================
+struct Asset {
+    const void* data = nullptr;  // 一直有效，不用释放
+    size_t      size = 0;
+};
+
+Asset loadAsset(const char* name) {
+    const HRSRC found = FindResourceA(nullptr, name, MAKEINTRESOURCEA(10));  // 10 = RT_RCDATA
+    const HGLOBAL loaded = found ? LoadResource(nullptr, found) : nullptr;
+    if (!loaded) return {};
+    return { LockResource(loaded), SizeofResource(nullptr, found) };
+}
 
 // ============================================================
 // 物理：只依赖 GLM，不碰窗口、渲染和声音
@@ -816,7 +833,7 @@ public:
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // 着色器输出的是预乘过透明度的颜色
 
         faces_[(int)Mood::Idle]  = loadTexture("think.png");
         faces_[(int)Mood::Laugh] = loadTexture("laugh.png");
@@ -845,13 +862,11 @@ public:
     }
 
     // 清成全透明后画出网格（不交换缓冲区）
-    void draw(const std::vector<Vertex>& mesh, Mood mood, float scale = 1) {
+    void draw(const std::vector<Vertex>& mesh, Mood mood) {
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(prog_);
         glBindTexture(GL_TEXTURE_2D, faceTexture(mood));
-        // 球缩得比原尺寸小时改用多级贴图，否则边缘和细线会起锯齿
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, scale < 0.99f ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferSubData(GL_ARRAY_BUFFER, 0, mesh.size() * sizeof(Vertex), mesh.data());
@@ -870,9 +885,19 @@ private:
         const char* vs = R"(#version 330 core
 layout(location=0) in vec2 aPos; layout(location=1) in vec2 aUV;
 out vec2 uv; void main(){ uv=aUV; gl_Position=vec4(aPos,0,1); })";
+        // 抗锯齿：球边按“离球心多远”算，在边内侧用一个屏幕像素从不透明过渡到透明，
+        // 变形、缩放后都是这样，和贴图自己有没有透明边无关
         const char* fs = R"(#version 330 core
 in vec2 uv; out vec4 col; uniform sampler2D tex;
-void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
+void main(){
+    vec2 d = uv - 0.5;
+    float r = length(d) * 2.0;                      // 静止形状里离球心多远，1 = 网格外沿
+    float pixel = length(vec2(dFdx(r), dFdy(r)));   // 一个屏幕像素跨多少 r
+    float edge = clamp((0.995 - r) / pixel, 0.0, 1.0);
+    vec4 t = texture(tex, uv, -0.5);                // 偏清晰半级
+    float a = t.a * edge;
+    col = vec4(t.rgb * a, a);                       // 桌面合成要预乘过透明度的颜色
+})";
 
         GLuint v = compileShader(GL_VERTEX_SHADER, vs);
         GLuint f = compileShader(GL_FRAGMENT_SHADER, fs);
@@ -885,17 +910,38 @@ void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
         return prog;
     }
 
+    // 圆形素材最外圈往往是透明的：沿半径把里面的颜色铺出去。球边的透明度统一由着色器算，
+    // 缩小取样时也不会把透明处的杂色混进来
+    static void fillRim(unsigned char* rgba, int w, int h) {
+        const float inner = 0.955f;  // 这个半径以内原样保留
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                unsigned char* p = rgba + (y * w + x) * 4;
+                const vec2 q((x + 0.5f) / w * 2 - 1, (y + 0.5f) / h * 2 - 1);
+                const float r = glm::length(q);
+                if (r <= inner + 0.01f || p[3] == 255) continue;
+                const vec2 from = (q * (inner / r) + 1.0f) * 0.5f;
+                const unsigned char* s = rgba + (int(from.y * h) * w + int(from.x * w)) * 4;
+                std::copy(s, s + 4, p);
+            }
+    }
+
     // 读取失败返回 0
-    static GLuint loadTexture(const char* path) {
+    static GLuint loadTexture(const char* name) {
+        const Asset file = loadAsset(name);
+        if (!file.data) return 0;
         int w, h, n;
         stbi_set_flip_vertically_on_load(true);
-        unsigned char* d = stbi_load(path, &w, &h, &n, 4);
+        unsigned char* d = stbi_load_from_memory((const stbi_uc*)file.data, (int)file.size, &w, &h, &n, 4);
         if (!d) return 0;
+        if (n == 4) fillRim(d, w, h);
         GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
-        glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glGenerateMipmap(GL_TEXTURE_2D);  // 贴图比球大好几倍：用多级贴图，细线和牙齿缩小后不闪
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        if (glfwExtensionSupported("GL_EXT_texture_filter_anisotropic"))  // 压扁、拉长时只有一个方向缩得多，别让另一个方向跟着糊
+            glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, 8.0f);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         stbi_image_free(d);
@@ -1009,10 +1055,8 @@ public:
         return vec2(px + cx, py + cy);
     }
 
-    // Alt+F4，或这个窗口在前台时按了 Esc
-    bool wantsClose() const {
-        return glfwWindowShouldClose(win_) || glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS;
-    }
+    bool wantsClose() const { return glfwWindowShouldClose(win_) != 0; }                // Alt+F4
+    bool escapeDown() const { return glfwGetKey(win_, GLFW_KEY_ESCAPE) == GLFW_PRESS; }  // 这个窗口在前台时按着 Esc
 
     // 窗口左上角现在的屏幕坐标
     vec2 position() const {
@@ -1126,6 +1170,8 @@ private:
 // ============================================================
 // 声音输出：不管开几个球，声卡只打开一次。几路笑声叠起来超过上限时整体压一下，不爆音
 // ============================================================
+constexpr const char* LAUGH_FILES[] = { "laugh_a.wav", "laugh_b.wav", "laugh_c.wav", "laugh_full.wav" };  // 最后一个是完整版
+
 class AudioEngine {
 public:
     AudioEngine() {
@@ -1133,6 +1179,7 @@ public:
         config.onProcess = limit;
         config.pProcessUserData = this;
         ready_ = ma_engine_init(&config, &engine_) == MA_SUCCESS;
+        if (ready_) registerSounds();
     }
 
     ~AudioEngine() { if (ready_) ma_engine_uninit(&engine_); }
@@ -1143,6 +1190,15 @@ public:
     ma_engine* get() { return ready_ ? &engine_ : nullptr; }  // 没有声卡时是空
 
 private:
+    // 把打包在 exe 里的笑声按文件名登记给引擎，之后照常按名字打开
+    void registerSounds() {
+        for (const char* name : LAUGH_FILES) {
+            const Asset file = loadAsset(name);
+            if (file.data)
+                ma_resource_manager_register_encoded_data(ma_engine_get_resource_manager(&engine_), name, file.data, file.size);
+        }
+    }
+
     // 混音完成后在声音线程里调用：超过上限立刻压低，之后慢慢放回来
     static void limit(void* user, float* frames, ma_uint64 count) {
         auto* self = static_cast<AudioEngine*>(user);
@@ -1173,9 +1229,9 @@ public:
 
     explicit LaughPlayer(ma_engine* engine) {
         if (!engine) return;
-        const char* files[CLIPS] = { "laugh_a.wav", "laugh_b.wav", "laugh_c.wav", "laugh_full.wav" };
+        static_assert(sizeof(LAUGH_FILES) / sizeof(LAUGH_FILES[0]) == CLIPS, "笑声文件数要和 CLIPS 一致");
         for (int i = 0; i < CLIPS; i++)  // 同一个文件的数据由引擎缓存，各个球共用
-            loaded_[i] = ma_sound_init_from_file(engine, files[i], 0, nullptr, nullptr, &sounds_[i]) == MA_SUCCESS;
+            loaded_[i] = ma_sound_init_from_file(engine, LAUGH_FILES[i], 0, nullptr, nullptr, &sounds_[i]) == MA_SUCCESS;
     }
 
     ~LaughPlayer() {
@@ -1378,7 +1434,7 @@ struct Ball {
     void paint(Mood mood, float scale) {
         window.makeCurrent();
         const vec2 size = window.keepSize(side(scale));
-        renderer.draw(buildBallMesh(body, window.position(), size, scale), mood, scale);
+        renderer.draw(buildBallMesh(body, window.position(), size, scale), mood);
         window.present();
     }
 
@@ -1449,6 +1505,8 @@ private:
         drawAll(frameDt);
         const double busy = desktop_.time() - began;
         desktop_.nextFrame();  // 鼠标回调在这里触发
+        for (auto& b : balls_)
+            if (b->window.escapeDown()) { quitAll(); return; }
         watchLoad(busy, frameDt);
         removeClosed();
         acceptNewBalls(frameDt);
@@ -1625,6 +1683,18 @@ private:
         }
     }
 
+    // Esc：所有球一起关掉（排队等着生成的也不要了），声音淡出完程序结束
+    void quitAll() {
+        std::vector<std::unique_ptr<Ball>> gone;
+        gone.swap(balls_);  // 先让列表空着：销毁窗口时系统可能回调进来遍历它
+        for (auto& b : gone) {
+            b->laugh->fadeOut();
+            farewells_.push_back(std::move(b->laugh));
+        }
+        gone.clear();  // 窗口立刻消失
+        std::this_thread::sleep_for(std::chrono::milliseconds(cfg::LAUGH_FADE_MS + 30));
+    }
+
     void removeClosed() {
         const size_t before = balls_.size();
         for (size_t i = 0; i < balls_.size(); ) {
@@ -1762,7 +1832,7 @@ int main() {
     // 只让一个进程真正运行：已经开着的话，通知它多生一个球，自己退出
     HANDLE newBall = CreateSemaphoreW(nullptr, 0, 256, L"Local\\blob-new-ball");
     if (newBall && GetLastError() == ERROR_ALREADY_EXISTS) {
-        AllowSetForegroundWindow(ASFW_ANY);  // 让新球的窗口能拿到焦点（Esc 关的就是它）
+        AllowSetForegroundWindow(ASFW_ANY);  // 让新球的窗口能拿到焦点：不用先点它就能按 Esc
         ReleaseSemaphore(newBall, 1, nullptr);
         CloseHandle(newBall);
         return 0;
@@ -1772,4 +1842,5 @@ int main() {
         app.run();
     }
     if (newBall) CloseHandle(newBall);
+    return 0;
 }
