@@ -48,9 +48,12 @@ using glm::vec2;
 // ============================================================
 namespace cfg {
 
-// 形状与窗口
-constexpr float R   = 80.0f;   // 半径（像素）
+// 形状与窗口。这里和下面所有的长度、速度都按“屏幕短边 1080 像素”给；
+// 别的分辨率下整个球连同它的世界按比例缩放，在屏幕上占的大小和动起来的样子都一样
+constexpr float R   = 80.0f;   // 半径
 constexpr float WIN = 280.0f;  // 窗口边长，要比直径大，留出变形空间
+constexpr float REF_SCREEN = 1080.0f;                 // 屏幕短边这么多像素时不缩放
+constexpr float SCALE_MIN = 0.5f, SCALE_MAX = 4.0f;   // 缩放倍率的范围
 
 // 材料（有限元；密度取 1，刚度单位是 像素²/秒²）
 constexpr float MU      = 8.0e6f; // 剪切刚度：越小越软，越容易拉长压扁
@@ -154,7 +157,7 @@ constexpr float CATCH_COOLDOWN  = 6.0f;      // 跟着笑过一次后这么久�
 // 物理：只依赖 GLM，不碰窗口、渲染和声音
 // ============================================================
 
-// 球的活动范围（屏幕坐标，y 向下）
+// 球的活动范围，y 向下。物理世界的坐标 = 屏幕像素 / 缩放倍率
 struct Bounds {
     float left, top, right, bottom;
     bool  trampoline;  // 底边是任务栏跳床
@@ -778,10 +781,10 @@ struct Vertex {
     vec2 uv;
 };
 
-// windowOrigin、windowSize：窗口左上角的屏幕坐标和实际边长
-std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin, vec2 windowSize) {
-    auto ndc = [&](vec2 screen) {
-        vec2 l = (screen - windowOrigin) / windowSize;
+// windowOrigin、windowSize：窗口左上角的屏幕坐标和实际边长（像素）；scale：物理坐标乘它得到像素
+std::vector<Vertex> buildBallMesh(const SoftBody& body, vec2 windowOrigin, vec2 windowSize, float scale) {
+    auto ndc = [&](vec2 world) {
+        vec2 l = (world * scale - windowOrigin) / windowSize;
         return vec2(l.x * 2 - 1, 1 - l.y * 2);
     };
 
@@ -842,11 +845,13 @@ public:
     }
 
     // 清成全透明后画出网格（不交换缓冲区）
-    void draw(const std::vector<Vertex>& mesh, Mood mood) {
+    void draw(const std::vector<Vertex>& mesh, Mood mood, float scale = 1) {
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(prog_);
         glBindTexture(GL_TEXTURE_2D, faceTexture(mood));
+        // 球缩得比原尺寸小时改用多级贴图，否则边缘和细线会起锯齿
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, scale < 0.99f ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferSubData(GL_ARRAY_BUFFER, 0, mesh.size() * sizeof(Vertex), mesh.data());
@@ -888,6 +893,7 @@ void main(){ vec4 c=texture(tex,uv); if(c.a<0.01) discard; col=c; })";
         if (!d) return 0;
         GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+        glGenerateMipmap(GL_TEXTURE_2D);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -925,18 +931,27 @@ public:
     Desktop(const Desktop&) = delete;
     Desktop& operator=(const Desktop&) = delete;
 
-    // 现在的主屏：活动范围和刷新率。读不到（正在切换、显示器全关了）返回 false。
+    struct Screen {
+        Bounds area;         // 球能活动的范围（屏幕像素）
+        float  scale;        // 球该放大几倍
+        int    refreshRate;
+    };
+
+    // 现在的主屏。读不到（正在切换、显示器全关了）返回 false。
     // 主屏工作区 = 屏幕去掉任务栏；它的底边比屏幕底边高，说明任务栏在底部且没隐藏
-    bool screen(Bounds& bounds, int& refreshRate) const {
+    bool screen(Screen& out) const {
         GLFWmonitor* mon = glfwGetPrimaryMonitor();
         const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
         if (!vm) return false;
         int mx, my, wx, wy, ww = 0, wh = 0;
         glfwGetMonitorPos(mon, &mx, &my);
         glfwGetMonitorWorkarea(mon, &wx, &wy, &ww, &wh);
-        if (ww < 2 * cfg::R || wh < 2 * cfg::R) return false;
-        bounds = { (float)wx, (float)wy, float(wx + ww), float(wy + wh), (wy + wh) < (my + vm->height) };
-        refreshRate = vm->refreshRate > 0 ? vm->refreshRate : 60;
+        // 按短边算：横屏就是按高度，竖屏按宽度
+        const float scale = glm::clamp(std::min(vm->width, vm->height) / cfg::REF_SCREEN, cfg::SCALE_MIN, cfg::SCALE_MAX);
+        if (ww < 2 * cfg::R * scale || wh < 2 * cfg::R * scale) return false;
+        out.area = { (float)wx, (float)wy, float(wx + ww), float(wy + wh), (wy + wh) < (my + vm->height) };
+        out.scale = scale;
+        out.refreshRate = vm->refreshRate > 0 ? vm->refreshRate : 60;
         return true;
     }
 
@@ -1340,8 +1355,11 @@ private:
 // 一个球身上的全部东西：窗口、身体、贴图、嗓子、表情
 // ============================================================
 struct Ball {
-    Ball(const Desktop& desktop, ma_engine* audio, vec2 position, int detail)
-        : window(desktop, (int)cfg::WIN, "blob"),
+    // 缩放倍率 scale 下窗口的边长（像素）
+    static int side(float scale) { return (int)lroundf(cfg::WIN * scale); }
+
+    Ball(const Desktop& desktop, ma_engine* audio, vec2 position, int detail, float scale)
+        : window(desktop, side(scale), "blob"),
           body(position, detail),
           renderer(body.nodes().size(), body.triangles()),
           laugh(std::make_unique<LaughPlayer>(audio)) {}
@@ -1349,18 +1367,18 @@ struct Ball {
     ~Ball() { window.makeCurrent(); }  // 贴图和缓冲要在自己的上下文里删
 
     // 窗口跟着球走（球在正中）。已经在该在的位置返回 false
-    bool wantsMove(OverlayWindow::Move& move) {
-        const vec2 corner = body.centroid() - vec2(cfg::WIN * 0.5f);
+    bool wantsMove(OverlayWindow::Move& move, float scale) {
+        const vec2 corner = body.centroid() * scale - vec2(side(scale) * 0.5f);
         move = { &window, (int)corner.x, (int)corner.y };
         const vec2 at = window.position();
         return move.x != (int)at.x || move.y != (int)at.y;
     }
 
     // 画到自己的窗口上。按窗口实际的位置和大小画，系统动过窗口也对得齐
-    void paint(Mood mood) {
+    void paint(Mood mood, float scale) {
         window.makeCurrent();
-        const vec2 size = window.keepSize((int)cfg::WIN);
-        renderer.draw(buildBallMesh(body, window.position(), size), mood);
+        const vec2 size = window.keepSize(side(scale));
+        renderer.draw(buildBallMesh(body, window.position(), size, scale), mood, scale);
         window.present();
     }
 
@@ -1406,7 +1424,8 @@ public:
           unit_(SoftBody::measureUnitCost()) {
         meter_.unit = unit_;
         detail_ = detailFor(1);
-        desktop_.screen(bounds_, refresh_);
+        Desktop::Screen screen;
+        if (desktop_.screen(screen)) useScreen(screen);
         spawn();
     }
 
@@ -1454,12 +1473,12 @@ private:
                                                   glm::length(b.body.meanVelocity()), frameDt);
             if (!b.body.grabbed() && (frame_ + i) % every != 0) continue;
             due.push_back({ &b, mood });
-            if (b.wantsMove(move)) moves.push_back(move);
+            if (b.wantsMove(move, scale_)) moves.push_back(move);
         }
         const double began = desktop_.time();
         OverlayWindow::moveAll(moves);
         const double moved = desktop_.time();
-        for (auto& d : due) d.first->paint(d.second);
+        for (auto& d : due) d.first->paint(d.second, scale_);
         if (settling_ > 0) return;
         if (!moves.empty()) Meter::mix(meter_.move, (moved - began) / (moves.size() + Meter::MOVE_FIXED));
         if (!due.empty()) Meter::mix(meter_.paint, (desktop_.time() - moved) / due.size());
@@ -1517,13 +1536,25 @@ private:
 
     // 分辨率、任务栏或主屏变了（换分辨率、远程桌面连上来……）：换成新的活动范围，球跟着搬过去
     void followScreen() {
-        Bounds now = bounds_;
-        if (!desktop_.screen(now, refresh_)) return;
-        if (now.left == bounds_.left && now.top == bounds_.top && now.right == bounds_.right
-            && now.bottom == bounds_.bottom && now.trampoline == bounds_.trampoline) return;
-        moveBalls(bounds_, now);
-        bounds_ = now;
+        Desktop::Screen now;
+        if (!desktop_.screen(now)) return;
+        const Bounds from = bounds_;
+        const float oldScale = scale_;
+        useScreen(now);
+        if (from.left == bounds_.left && from.top == bounds_.top && from.right == bounds_.right
+            && from.bottom == bounds_.bottom && from.trampoline == bounds_.trampoline && oldScale == scale_) return;
+        moveBalls(from, bounds_);
     }
+
+    // 记下屏幕的缩放倍率和刷新率，把活动范围从像素换成物理坐标
+    void useScreen(const Desktop::Screen& s) {
+        scale_ = s.scale;
+        refresh_ = s.refreshRate;
+        bounds_ = { s.area.left / scale_, s.area.top / scale_, s.area.right / scale_, s.area.bottom / scale_, s.area.trampoline };
+    }
+
+    // 鼠标现在的物理坐标。window 随便哪个球的窗口都行
+    vec2 cursorIn(const OverlayWindow& window) const { return window.cursorPos() / scale_; }
 
     // 每个球保持它在屏幕上的相对位置（贴地的还贴地）；缩小后挤到一起的先推开，免得一开算就炸开
     void moveBalls(const Bounds& from, const Bounds& to) {
@@ -1555,7 +1586,7 @@ private:
     // 添一个球
     void spawn() {
         retune((int)balls_.size() + 1);
-        balls_.push_back(std::make_unique<Ball>(desktop_, audio_.get(), spawnPosition(), detail_));
+        balls_.push_back(std::make_unique<Ball>(desktop_, audio_.get(), spawnPosition(), detail_, scale_));
         Ball* ball = balls_.back().get();
         ball->window.onLeftButton([this, ball](bool pressed) { handleLeftButton(*ball, pressed); });
         sinceSpawn_ = 0;
@@ -1615,7 +1646,7 @@ private:
     void updatePointer() {
         for (auto& b : balls_) {
             const bool held = b->body.grabbed();
-            const bool over = held || b->body.contains(b->window.cursorPos());
+            const bool over = held || b->body.contains(cursorIn(b->window));
             b->window.setClickThrough(!over);
             b->window.setCursor(held ? CursorShape::Move : over ? CursorShape::Hand : CursorShape::Arrow);
         }
@@ -1652,7 +1683,7 @@ private:
         }
         vec2 mouse(0), vel(0);
         if (held) {
-            mouse = held->window.cursorPos();  // 鼠标位置每帧采样一次
+            mouse = cursorIn(held->window);  // 鼠标位置每帧采样一次
             vel = mouseVelocity(desktop_.time(), mouse);
         }
 
@@ -1688,7 +1719,7 @@ private:
     // 只有点在球上才抓得住，点哪抓哪。clicked 是收到点击的那个窗口的球
     void handleLeftButton(Ball& clicked, bool pressed) {
         if (pressed) {
-            const vec2 mouse = clicked.window.cursorPos();
+            const vec2 mouse = cursorIn(clicked.window);
             trail_.assign(1, { desktop_.time(), mouse });
             if (!clicked.body.grab(mouse))  // 球刚好挪开了：看看点到的是不是别的球
                 for (auto& b : balls_)
@@ -1705,7 +1736,8 @@ private:
     Desktop     desktop_;
     AudioEngine audio_;
     HANDLE      newBall_;
-    Bounds      bounds_{ 0, 0, 1920, 1080, false };  // 当前屏幕的活动范围
+    Bounds      bounds_{ 0, 0, 1920, 1080, false };  // 当前屏幕的活动范围（物理坐标）
+    float       scale_ = 1;                          // 物理坐标乘它 = 屏幕像素
     int         refresh_ = 60;                       // 当前屏幕刷新率
     float       screenCheck_ = 0;                    // 过多久再看一次屏幕有没有变
 
